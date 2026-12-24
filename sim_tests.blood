@@ -1,0 +1,497 @@
+namespace appleskin
+
+priv fn make_survival_vitals(food: u32, sat: f32, hp: f32) -> marrow.PlayerVitals {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = hp
+    v.max_health = 20.0f32
+    v.food = food
+    v.saturation = sat
+    v.game_mode = marrow.GAME_MODE_SURVIVAL
+    v
+}
+
+test "sim_config_roundtrip_and_reload" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let c0: Config = load_config()
+        assert config_is_default(c0)
+
+        let c1: Config = Config {
+            show_food_values_in_tooltip: false
+            show_food_values_in_tooltip_always: false
+            show_saturation_hud_overlay: false
+            show_food_values_hud_overlay: true
+            show_food_values_hud_overlay_when_offhand: false
+            show_food_exhaustion_hud_underlay: true
+            show_food_health_hud_overlay: false
+            show_vanilla_animations_overlay: false
+            max_hud_overlay_flash_alpha: 0.42f32
+        }
+        save_config(c1)
+        on_config_reload()
+        let c2: Config = load_config()
+        assert !c2.show_food_values_in_tooltip
+        assert !c2.show_food_values_in_tooltip_always
+        assert !c2.show_saturation_hud_overlay
+        assert c2.show_food_values_hud_overlay
+        assert !c2.show_food_values_hud_overlay_when_offhand
+        assert c2.show_food_exhaustion_hud_underlay
+        assert !c2.show_food_health_hud_overlay
+        assert !c2.show_vanilla_animations_overlay
+        assert std.f32.abs(c2.max_hud_overlay_flash_alpha - 0.42f32) < 0.001f32
+
+        // Corrupt values fall back cleanly without trapping.
+        marrow.Save.cfg_set(CFG_MAX_HUD_OVERLAY_FLASH_ALPHA, "NaN")
+        marrow.Save.cfg_set(CFG_SHOW_SATURATION_HUD_OVERLAY, "maybe")
+        let c3: Config = load_config()
+        assert c3.show_saturation_hud_overlay
+        assert std.f32.abs(c3.max_hud_overlay_flash_alpha - 0.65f32) < 0.001f32
+    }
+}
+
+test "sim_server_to_client_sync_and_malformed_packet_rejection" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let _eid: ai.EntityId = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_vitals(sim, 7u32, .Some(make_survival_vitals(20u32, 12.8f32, 20.0f32)))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.loopback = true
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+        // Local client vitals still show stale 0.0 (vanilla hasn't synced 12.8).
+        s.local_player_vitals = .Some(make_survival_vitals(20u32, 0.0f32, 20.0f32))
+    })
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_server_tick()
+        // Second identical tick must NOT resend.
+        on_server_tick()
+    }
+
+    let sent_count: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.sent.len()
+    })
+    assert sent_count == 1u64
+
+    // Inject malformed S2C packets alongside the valid 12.8 loopback packet.
+    let bad_nan: [u8; 4] = [0x7Fu8, 0xC0u8, 0x00u8, 0x00u8]
+    let bad_long: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let bad_bool: [u8; 1] = [9u8]
+    let good_exh: [u8; 4] = match encode_exhaustion_sync(2.25f32) { .Some(b) => b, .None => [0u8; 4] }
+    marrow.sim_push_packet(sim, channel_saturation_hash(), 0u32, bad_nan)
+    marrow.sim_push_packet(sim, channel_saturation_hash(), 0u32, bad_long)
+    marrow.sim_push_packet(sim, channel_exhaustion_hash(), 0u32, good_exh)
+    marrow.sim_push_packet(sim, channel_natural_regen_hash(), 0u32, bad_bool)
+    marrow.sim_push_packet(sim, channel_natural_regen_hash(), 0u32, encode_natural_regen_sync(false))
+
+    provide { marrow.SimHost(sim) } {
+        on_net_s2c()
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert sl[0u64].client_sync.has_saturation
+        assert sl[0u64].client_sync.saturation == 12.8f32
+        assert sl[0u64].client_sync.has_exhaustion
+        assert sl[0u64].client_sync.exhaustion == 2.25f32
+        assert !sl[0u64].client_sync.natural_regeneration
+        assert sl[0u64].client_sync.rejected_packets == 3u64
+        release_state(move lease)
+
+        // HUD draws 7 saturation icons (ceil(12.8 / 2) = 7) using synced saturation.
+        on_hud_2d()
+    }
+
+    let draws: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.sprite_draws.len()
+    })
+    assert draws == 7u64
+
+    // Player leave + join clears server cache; world load clears client sync.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_event.player_id = 7u32
+    })
+    provide { marrow.SimHost(sim) } {
+        on_player_leave()
+        on_player_join()
+        on_server_tick()
+        on_world_load()
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert !sl[0u64].client_sync.has_saturation
+        assert sl[0u64].client_sync.natural_regeneration
+        assert sl[0u64].server_sync.active_count() == 0u32
+        release_state(move lease)
+    }
+    let sent_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.sent.len()
+    })
+    assert sent_after == 2u64
+}
+
+test "sim_saturation_hud_hidden_in_creative_spectator_f1_screen_and_dead" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+        s.local_player_vitals = .Some(make_survival_vitals(20u32, 5.0f32, 20.0f32))
+    })
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_hud_2d()
+    }
+    let d_surv: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let n: u64 = s.sprite_draws.len()
+        s.sprite_draws.clear()
+        let v: marrow.PlayerVitals = make_survival_vitals(20u32, 5.0f32, 20.0f32)
+        v.game_mode = marrow.GAME_MODE_CREATIVE
+        s.local_player_vitals = .Some(v)
+        n
+    })
+    assert d_surv == 3u64
+
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    let d_cre: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let n: u64 = s.sprite_draws.len()
+        s.sprite_draws.clear()
+        let v: marrow.PlayerVitals = make_survival_vitals(20u32, 5.0f32, 20.0f32)
+        v.game_mode = marrow.GAME_MODE_SPECTATOR
+        s.local_player_vitals = .Some(v)
+        n
+    })
+    assert d_cre == 0u64
+
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    let d_spec: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let n: u64 = s.sprite_draws.len()
+        s.sprite_draws.clear()
+        let v: marrow.PlayerVitals = make_survival_vitals(20u32, 5.0f32, 0.0f32)
+        v.flags = marrow.PLAYER_FLAG_DEAD
+        s.local_player_vitals = .Some(v)
+        n
+    })
+    assert d_spec == 0u64
+
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    let d_dead: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let n: u64 = s.sprite_draws.len()
+        s.sprite_draws.clear()
+        s.local_player_vitals = .Some(make_survival_vitals(20u32, 5.0f32, 20.0f32))
+        s.gui_screen_open = true
+        n
+    })
+    assert d_dead == 0u64
+
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    let d_scr: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let n: u64 = s.sprite_draws.len()
+        s.sprite_draws.clear()
+        s.gui_screen_open = false
+        s.config.insert("hud.hidden", "1")
+        n
+    })
+    assert d_scr == 0u64
+
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        on_hud_2d()
+    }
+    let d_f1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.sprite_draws.len()
+    })
+    assert d_f1 == 0u64
+}
+
+test "sim_config_screen_open_toggle_save_cancel_escape_and_no_ghost" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+        s.current_command_text = "appleskin"
+        // Simulate ChatScreen still open during command dispatch.
+        s.gui_screen_open = true
+    })
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_client_command()
+        on_client_tick()
+    }
+    let cancelled: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let c: bool = s.event_cancelled
+        // ChatScreen closes on next tick.
+        s.gui_screen_open = false
+        c
+    })
+    assert cancelled
+
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert sl[0u64].config_screen.open
+        release_state(move lease)
+    }
+
+    // Toggle showSaturationHudOverlay and click Done -> persists false and closes.
+    marrow.sim_click(sim, "appleskin.cfg.showSaturationHudOverlay")
+    marrow.sim_click(sim, "appleskin.cfg.done")
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        assert !load_config().show_saturation_hud_overlay
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert !sl[0u64].config_screen.open
+        release_state(move lease)
+    }
+
+    // Reopen, toggle, and close via Escape -> discards draft.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.clicks.clear()
+        s.gui_screen_open = false
+        s.current_command_text = "appleskin config"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        on_client_tick()
+    }
+    marrow.sim_click(sim, "appleskin.cfg.showSaturationHudOverlay")
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+    provide { marrow.SimHost(sim) } {
+        on_input()
+        assert !load_config().show_saturation_hud_overlay
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert !sl[0u64].config_screen.open
+        release_state(move lease)
+    }
+
+    // Open then world load -> no ghost screen.
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.clicks.clear()
+        s.gui_screen_open = false
+        s.current_command_text = "appleskin"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        on_client_tick()
+        on_world_load()
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert !sl[0u64].config_screen.open
+        assert !sl[0u64].config_screen.pending_open
+        release_state(move lease)
+    }
+
+    // `/appleskin reset` restores defaults.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "appleskin reset"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        assert config_is_default(load_config())
+    }
+}
+
+test "sim_exhaustion_natural_regen_sync_and_flood_bound" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let tr: ServerSyncTracker = ServerSyncTracker.new()
+    let k1: PlayerSyncKey = player_sync_key(11u32, .Some((100u64, 200u64)))
+    let players: [u32; 2] = [11u32, 12u32]
+
+    provide { marrow.SimHost(sim) } {
+        assert sync_player_exhaustion(mut tr, 11u32, k1, 0.5f32)
+        assert !sync_player_exhaustion(mut tr, 11u32, k1, 0.505f32)
+        assert sync_player_exhaustion(mut tr, 11u32, k1, 0.52f32)
+        assert sync_natural_regeneration(mut tr, players, true) == 0u32
+        assert sync_natural_regeneration(mut tr, players, false) == 2u32
+        assert sync_natural_regeneration(mut tr, players, false) == 0u32
+        assert sync_natural_regeneration(mut tr, players, true) == 2u32
+
+        // Also test on_player_join sends false when server tracker has natural_regeneration = false.
+        on_init()
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        sl[0u64].server_sync.natural_regeneration = false
+        release_state(move lease)
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.sent.clear()
+        s.current_event.player_id = 11u32
+    })
+    provide { marrow.SimHost(sim) } { on_player_join() }
+    let join_sent: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        assert s.sent.len() == 1u64
+        assert s.sent[0u64].channel == channel_natural_regen_hash()
+        assert s.sent[0u64].payload.len() == 1u64 && s.sent[0u64].payload[0u64] == 0u8
+        s.sent.len()
+    })
+    assert join_sent == 1u64
+
+    // Flood 100 packets on saturation channel: single drain stops at MAX_S2C_DRAIN_PER_CHANNEL (64).
+    let pkt: [u8; 4] = match encode_saturation_sync(3.5f32) { .Some(b) => b, .None => [0u8; 4] }
+    let i: u32 = 0u32
+    while i < 100u32 {
+        marrow.sim_push_packet(sim, channel_saturation_hash(), 0u32, pkt)
+        i += 1u32
+    }
+    let cs: ClientSyncState = ClientSyncState.new()
+    provide { marrow.SimHost(sim) } {
+        let n1: u32 = drain_s2c_packets(mut cs)
+        let n2: u32 = drain_s2c_packets(mut cs)
+        assert n1 == MAX_S2C_DRAIN_PER_CHANNEL
+        assert n2 == 36u32
+        assert cs.saturation == 3.5f32
+    }
+}
+
+test "sim_draw_emitters_tooltip_and_key_helpers" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer { marrow.sim_close(move sim) }
+
+    let bo: BarOffsets = BarOffsets.new()
+    bo.generate(0i32, 10.0f32, 10i32, 20.0f32, 0.0f32, 14i32, 5.0f32, false)
+    let big: FoodProperties = FoodProperties { nutrition: 24i32, saturation: 0.0f32, can_always_eat: false }
+    let lay: TooltipLayout = compute_tooltip_layout(big, big, false)
+
+    provide { marrow.SimHost(sim) } {
+        assert draw_exhaustion_underlay(2.0f32, 411i32, 321i32)
+        assert !draw_exhaustion_underlay(0.0f32, 411i32, 321i32)
+        assert draw_hunger_overlay(4i32, 14i32, 411i32, 321i32, 0.65f32, false, bo.food) == 4u32
+        assert draw_health_overlay(10.0f32, 14.0f32, false, 229i32, 321i32, 0.65f32, bo.health.view_of()[0u64..10u64]) == 4u32
+        assert render_tooltip_overlay(lay, 10i32, 20i32) == 4u32
+        assert localize_or("text.autoconfig.appleskin.title", "AppleSkin") == "AppleSkin"
+        assert !is_shift_down()
+        assert !is_ctrl_down(false)
+        assert !is_ctrl_down(true)
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.key_mods = marrow.MOD_SHIFT | marrow.MOD_SUPER
+    })
+    provide { marrow.SimHost(sim) } {
+        assert is_shift_down()
+        assert !is_ctrl_down(false)
+        assert is_ctrl_down(true)
+    }
+
+    // Exercise public API event structs and texture ID helpers.
+    let ev: FoodValuesEvent = FoodValuesEvent {
+        player_id: 1u32, item_hash: 42u64, meta_id: 0u32, default_food: big, modified_food: big,
+    }
+    assert ev.item_hash == 42u64
+    assert food_sprite_id(false, FoodType.Full) == "minecraft:hud/food_full"
+    assert food_sprite_id(true, FoodType.Half) == "minecraft:hud/food_half_hunger"
+    assert heart_sprite_id(true, HeartType.Container) == "minecraft:hud/heart/container_hardcore"
+    assert heart_sprite_id(false, HeartType.Half) == "minecraft:hud/heart/half"
+}
+
+test "sim_config_screen_slider_reset_cancel_and_tooltip_wrap" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let wrapped: Vec<str> = wrap_tooltip_text(config_option_fallback_tooltip(3u32), 44u64)
+    assert wrapped.len() >= 2u64
+    let wi: u64 = 0u64
+    while wi < wrapped.len() {
+        assert wrapped[wi].len() <= 44u64
+        wi += 1u64
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 320i32
+        s.viewport_h = 180i32 // Small viewport exercises scrollbar path!
+        s.current_command_text = "appleskin"
+        s.pointer_x = 160.0f32
+        s.pointer_y = 60.0f32
+    })
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_client_command()
+        on_client_tick()
+    }
+    marrow.sim_set_slider(sim, "appleskin.cfg.maxHudOverlayFlashAlpha", 0.30f32)
+    provide { marrow.SimHost(sim) } { on_hud_2d() }
+    marrow.sim_click(sim, "appleskin.cfg.cancel")
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        // Cancel discarded 0.30 draft.
+        assert config_is_default(load_config())
+    }
+}
+
+priv layer AsNoopInvoker: marrow.VtableInvoker {
+    fn on_error(_ctx: marrow.VtableCallCtx, _svc_id: u32, _op: u32, _code: i32) {}
+    fn call(
+        _ctx: marrow.VtableCallCtx,
+        _svc_id: u32,
+        _op: u32,
+        _in_bytes: [u8],
+        mut _out_buf: [u8],
+    ) -> i32 {
+        -1i32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_probe_hooks_and_emitters(mut st: LiveState) needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead, marrow.Net } {
+    let _s: bool = is_shift_down()
+    let _c: bool = is_ctrl_down(false)
+    let _d: u32 = draw_saturation_overlay(0.0f32, 12.8f32, 411i32, 321i32, 1.0f32, st.offsets.food)
+    let _e: bool = draw_exhaustion_underlay(2.0f32, 411i32, 321i32)
+    render_live_saturation_hud(mut st)
+    on_input()
+    on_server_tick()
+}
+
+test "sim_hook_wrappers_zero_heap_allocs_over_noop_vtable" {
+    let st: LiveState = LiveState.new()
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0u64
+        host_ctx: 0u64
+        mod_slot: 0u32
+        granted_caps: 0u64
+    }
+    provide { AsNoopInvoker } {
+        provide {
+            marrow.Core = marrow.BmodCoreLayer(ctx),
+            marrow.Ui = marrow.BmodUiLayer(ctx),
+            marrow.Input = marrow.BmodInputLayer(ctx),
+            marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+            marrow.Net = marrow.BmodNetLayer(ctx)
+        } {
+            budget_probe_hooks_and_emitters(mut st)
+        }
+    }
+}

@@ -1,0 +1,403 @@
+namespace appleskin
+
+// Marrow lifecycle, networking, input, and HUD hook entrypoints for AppleSkin.
+//
+// Core-first note (see `PARITY.md`):
+// Only features backed by real, canonical Marrow SDK primitives on the current
+// snapshot are wired into the live hooks below. Specifically:
+// - Wired live: config load/save/reload (`config/appleskin.bcfg`), native
+//   `/appleskin` config screen, `SaturationSync` S2C server->client sync,
+//   strict S2C decoding for all 3 channels (`saturation`, `exhaustion`,
+//   `natural_regeneration`), flash oscillator, and the HUD saturation overlay
+//   (when `saturation > 0`, using `appleskin:textures/icons.png`).
+// - Implemented & unit-tested, intentionally NOT faked in live hooks pending
+//   Marrow core primitives: exhaustion underlay (needs `PreFood` HUD phase +
+//   `FoodData.exhaustionLevel`), held-food hunger/saturation/health previews
+//   (needs `minecraft:food` + `minecraft:consumable` component reads, vanilla
+//   GUI sprites, `Hud.getGuiTicks()`, and `PostFood`/`PostHealth` phases),
+//   food-value tooltips (needs `ClientTooltipComponent` hook + food components
+//   + vanilla GUI sprites), `ExhaustionSync` / `NaturalRegenerationSync` server
+//   reads (needs `exhaustionLevel` + `GameRules.NATURAL_HEALTH_REGENERATION`),
+//   and F3 `appleskin:food_stats` registration (needs `DEBUG_SCREEN_ENTRY`).
+
+/// Parsed client-side `/appleskin` command.
+@derive(Copy, Eq)
+pub enum ClientCommand {
+    /// Not an `/appleskin` command (pass through to vanilla/server).
+    Ignore
+    /// Open the in-game config screen (`/appleskin` or `/appleskin config`).
+    OpenConfig
+    /// Reload `config/appleskin.bcfg` (`/appleskin reload`).
+    ReloadConfig
+    /// Reset config to upstream defaults and persist (`/appleskin reset`).
+    ResetConfig
+}
+
+/// Parses a client command string (with or without a leading `/`).
+pub fn parse_client_command(raw: str) -> ClientCommand {
+    let t: str = raw.trim()
+    let body: str = if t.starts_with("/") {
+        t[1u64..t.len()].trim()
+    } else {
+        t
+    }
+    if body == "appleskin" || body == "appleskin config" {
+        .OpenConfig
+    } else if body == "appleskin reload" {
+        .ReloadConfig
+    } else if body == "appleskin reset" {
+        .ResetConfig
+    } else {
+        .Ignore
+    }
+}
+
+/// Returns `true` when the player's game mode shows the vanilla survival HUD bars
+/// (`Survival` or `Adventure`).
+@budget(max_heap_allocs: 0)
+pub fn game_mode_shows_food_bar(game_mode: u8) -> bool {
+    game_mode == marrow.GAME_MODE_SURVIVAL || game_mode == marrow.GAME_MODE_ADVENTURE
+}
+
+/// Returns `true` when `vitals` indicates the player is currently riding a living
+/// vehicle whose health bar replaces the vanilla hunger bar.
+pub fn is_riding_living_vehicle(vitals: marrow.PlayerVitals) -> bool needs { marrow.WorldRead } {
+    if vitals.vehicle == ai.ENTITY_NULL {
+        return false
+    }
+    match marrow.WorldRead.entity_get(vitals.vehicle) {
+        .Some(info) => std.f32.is_finite(info.health) && info.health > 0.0f32,
+        .None => false,
+    }
+}
+
+/// Returns `true` when the saturation HUD overlay should draw for the given snapshot.
+@budget(max_heap_allocs: 0)
+pub fn should_draw_saturation_hud(
+    cfg: Config,
+    hud_hidden: bool,
+    pause_open: bool,
+    screen_open: bool,
+    vitals: marrow.PlayerVitals,
+    riding_living_vehicle: bool,
+) -> bool {
+    if !cfg.show_saturation_hud_overlay || hud_hidden || pause_open || screen_open {
+        return false
+    }
+    if !game_mode_shows_food_bar(vitals.game_mode) {
+        return false
+    }
+    if (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
+        return false
+    }
+    !riding_living_vehicle
+}
+
+/// One-time initialization hook (`.Init`). Safe on both client and dedicated server.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].config = load_config()
+    sl[0u64].config_loaded = true
+    sl[0u64].hud_hidden = read_host_flag("hud.hidden")
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    marrow.Core.log(marrow.LogLevel.Info, "AppleSkin initialized (unofficial Marrow port of 3.0.10)")
+}
+
+/// One-time shutdown hook (`.Shutdown`). Clears session-only UI state and drops the state box.
+pub fn on_shutdown() needs { marrow.Core } {
+    if try_claim_state() is .Some(lease) {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        sl[0u64].reset_session()
+        release_state(move lease)
+    }
+    drop_state()
+}
+
+/// Live configuration reload hook (`.ConfigReload`).
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].config = load_config()
+    sl[0u64].config_loaded = true
+    sl[0u64].hud_hidden = read_host_flag("hud.hidden")
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+}
+
+/// World load hook (`.WorldLoad`). Clears transient sync and session-only UI state
+/// so no ghost screen or stale server sync value carries across worlds.
+pub fn on_world_load() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].reset_session()
+    if !sl[0u64].config_loaded {
+        sl[0u64].config = load_config()
+        sl[0u64].config_loaded = true
+    }
+}
+
+/// Fixed-rate client tick hook (`.ClientTick`).
+@overflow(wrap)
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_loaded {
+        sl[0u64].config = load_config()
+        sl[0u64].config_loaded = true
+    }
+    sl[0u64].client_ticks += 1i32
+    sl[0u64].hud_hidden = read_host_flag("hud.hidden")
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    let max_a: f32 = sl[0u64].config.max_hud_overlay_flash_alpha
+    sl[0u64].flash.step(max_a)
+
+    // Complete a deferred `/appleskin` screen open once ChatScreen closes.
+    if sl[0u64].config_screen.pending_open {
+        if !marrow.Ui.gui_screen_open() {
+            sl[0u64].config_screen.pending_open = false
+            sl[0u64].config_screen.pending_ticks = 0u8
+            if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+                sl[0u64].config_screen.open = true
+                sl[0u64].config_screen.host_seen_open = false
+                sl[0u64].config_screen.open_grace_ticks = 6u8
+                sl[0u64].config_screen.draft = sl[0u64].config
+                sl[0u64].config_screen.scroll_y = 0.0f32
+            }
+        } else if sl[0u64].config_screen.pending_ticks > 0u8 {
+            sl[0u64].config_screen.pending_ticks -= 1u8
+        } else {
+            sl[0u64].config_screen.pending_open = false
+        }
+    }
+
+    // Reconcile if vanilla/host closed MarrowScreen externally (e.g. disconnect or another screen).
+    if sl[0u64].config_screen.open {
+        let host_open: bool = marrow.Ui.gui_screen_open()
+        let sid: u32 = marrow.Ui.gui_screen_id()
+        if host_open && (sid == CONFIG_SCREEN_ID.to_u32() || sid == 0u32) && !sl[0u64].pause_screen_open {
+            sl[0u64].config_screen.host_seen_open = true
+        } else if sl[0u64].config_screen.host_seen_open {
+            sl[0u64].config_screen.reset()
+        } else if sl[0u64].config_screen.open_grace_ticks > 0u8 {
+            sl[0u64].config_screen.open_grace_ticks -= 1u8
+        } else {
+            sl[0u64].config_screen.reset()
+        }
+    }
+}
+
+/// Fixed-rate server tick hook (`.ServerTick`).
+/// Syncs per-player saturation deltas to connected clients (vanilla only syncs when
+/// saturation hits zero or alongside a health/food packet).
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let players: [u32; 256] = [0u32; 256]
+    let count: u32 = marrow.WorldRead.player_list(mut players)
+    let n: u64 = if count.to_u64() < players.len() { count.to_u64() } else { players.len() }
+
+    sl[0u64].server_sync.begin_sweep()
+    let i: u64 = 0u64
+    while i < n {
+        let pid: u32 = players[i]
+        if pid != 0u32 {
+            if marrow.WorldRead.player_vitals(pid) is .Some(v) {
+                let uuid: Option<(u64, u64)> = marrow.WorldRead.player_uuid(pid)
+                let key: PlayerSyncKey = player_sync_key(pid, uuid)
+                let _sent: bool = sync_player_saturation(mut sl[0u64].server_sync, pid, key, v.saturation)
+            }
+        }
+        i += 1u64
+    }
+    sl[0u64].server_sync.end_sweep()
+}
+
+/// Server player-join hook (`.PlayerJoin`). Clears cached deltas and sends
+/// `NaturalRegenerationSync(false)` when `natural_regeneration` is `false`.
+pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pid: u32 = ev.player_id
+    if pid == 0u32 {
+        return
+    }
+    let key: PlayerSyncKey = player_sync_key(pid, marrow.WorldRead.player_uuid(pid))
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if sl[0u64].server_sync.on_player_join(pid, key) {
+        let payload: [u8; 1] = encode_natural_regen_sync(false)
+        let _ok: bool = marrow.Net.send_player(pid, channel_natural_regen_hash(), payload)
+    }
+}
+
+/// Server player-leave hook (`.PlayerLeave`). Releases cached sync state for the player.
+pub fn on_player_leave() needs { marrow.Core, marrow.WorldRead } {
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let pid: u32 = ev.player_id
+    if pid == 0u32 {
+        return
+    }
+    let key: PlayerSyncKey = player_sync_key(pid, marrow.WorldRead.player_uuid(pid))
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    sl[0u64].server_sync.remove_player(pid, key)
+}
+
+/// Client inbound S2C network hook (`.NetS2c`).
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let _n: u32 = drain_s2c_packets(mut sl[0u64].client_sync)
+}
+
+/// Client command hook (`.ClientCommand`). Handles `/appleskin [config|reload|reset]`
+/// locally without sending it to the server.
+pub fn on_client_command() needs { marrow.Core, marrow.Save } {
+    let cmd: ClientCommand = parse_client_command(marrow.Core.command_text())
+    if cmd == ClientCommand.Ignore {
+        return
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    match cmd {
+        .Ignore => {},
+        .OpenConfig => {
+            if !sl[0u64].config_loaded {
+                sl[0u64].config = load_config()
+                sl[0u64].config_loaded = true
+            }
+            sl[0u64].config_screen.pending_open = true
+            sl[0u64].config_screen.pending_ticks = CONFIG_OPEN_MAX_WAIT_TICKS
+        },
+        .ReloadConfig => {
+            sl[0u64].config = load_config()
+            sl[0u64].config_loaded = true
+            if sl[0u64].config_screen.open {
+                sl[0u64].config_screen.draft = sl[0u64].config
+            }
+        },
+        .ResetConfig => {
+            let d: Config = Config.defaults()
+            sl[0u64].config = d
+            sl[0u64].config_loaded = true
+            save_config(d)
+            if sl[0u64].config_screen.open {
+                sl[0u64].config_screen.draft = d
+            }
+        },
+    }
+}
+
+/// Client input hook (`.Input`). Closes the AppleSkin config screen on `Escape`.
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
+    if !marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        return
+    }
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if sl[0u64].config_screen.open {
+        sl[0u64].config_screen.reset()
+        let _closed: bool = marrow.Ui.close_local_screen()
+    }
+}
+
+/// Zero-allocation steady-state HUD saturation overlay pass.
+pub fn render_live_saturation_hud(mut st: LiveState) needs { marrow.Ui, marrow.WorldRead } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw < 182.0f32 || vh < 40.0f32 {
+        return
+    }
+    let screen_open: bool = marrow.Ui.gui_screen_open()
+    let .Some(vitals) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
+        return
+    }
+    let riding_living: bool = is_riding_living_vehicle(vitals)
+    if !should_draw_saturation_hud(st.config, st.hud_hidden, st.pause_screen_open, screen_open, vitals, riding_living) {
+        return
+    }
+    let sat: f32 = st.client_sync.effective_saturation(vitals.saturation)
+    if !(sat > 0.0f32) {
+        return
+    }
+    let gui_w: i32 = std.f32.floor(vw).to_i32()
+    let gui_h: i32 = std.f32.floor(vh).to_i32()
+    let anchors: HudBarAnchors = compute_vanilla_hud_anchors(gui_w, gui_h)
+    // When `sat > 0.0`, vanilla `Hud.extractFood` never jitters hunger shanks.
+    st.offsets.generate(
+        st.client_ticks,
+        vitals.health,
+        0i32,
+        vitals.max_health,
+        vitals.absorption,
+        vitals.food.to_i32(),
+        sat,
+        false,
+    )
+    let _drawn: u32 = draw_saturation_overlay(0.0f32, sat, anchors.food_right, anchors.top, 1.0f32, st.offsets.food)
+}
+
+/// 2D HUD render hook (`.Hud2d`).
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Save } {
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    if sl[0u64].config_screen.open {
+        // Also handle Escape if delivered on the render frame before `on_input`.
+        if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+            sl[0u64].config_screen.reset()
+            let _closed: bool = marrow.Ui.close_local_screen()
+            return
+        }
+        let action: ConfigScreenAction = render_config_screen(mut sl[0u64].config_screen)
+        match action {
+            .None => {},
+            .SaveAndClose => {
+                let saved: Config = sanitize_config(sl[0u64].config_screen.draft)
+                sl[0u64].config = saved
+                save_config(saved)
+                sl[0u64].config_screen.reset()
+                let _closed: bool = marrow.Ui.close_local_screen()
+            },
+            .CancelAndClose => {
+                sl[0u64].config_screen.reset()
+                let _closed: bool = marrow.Ui.close_local_screen()
+            },
+        }
+        return
+    }
+
+    render_live_saturation_hud(mut sl[0u64])
+}

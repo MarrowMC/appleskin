@@ -1,0 +1,267 @@
+namespace appleskin
+
+// Native Minecraft-styled in-game configuration screen (replacing upstream's
+// optional Cloth Config / ModMenu / Configured screens on standalone Marrow).
+//
+// Built strictly with `kit_vanilla` SDK widgets: sharp 0px corners, tactile
+// 9-slice beveled panel, a single recessed inset well with flat rows, square
+// beveled checkboxes (never pill switches), a notched slider for
+// `maxHudOverlayFlashAlpha`, chunky pixel scrollbar when needed, and localized
+// hover tooltips. Opened via `/appleskin` or `/appleskin config`.
+
+/// Local `MarrowScreen` identifier for the AppleSkin config screen (`"AS"`).
+pub const CONFIG_SCREEN_ID: u16 = 0x4153u16
+
+/// Ticks to wait after `/appleskin` before opening `MarrowScreen` if `ChatScreen`
+/// is still closing on the submit tick.
+pub const CONFIG_OPEN_MAX_WAIT_TICKS: u8 = 10u8
+
+priv const CFG_BACKDROP_RGBA: u32 = 0x0000_0099u32
+priv const CFG_PANEL_MAX_W: f32 = 312.0f32
+priv const CFG_PANEL_MAX_H: f32 = 224.0f32
+priv const CFG_ROW_H: f32 = 18.0f32
+priv const CFG_SLIDER_ROW_H: f32 = 22.0f32
+priv const CFG_PAD: f32 = 8.0f32
+priv const CFG_HEADER_H: f32 = 20.0f32
+priv const CFG_FOOTER_H: f32 = 28.0f32
+priv const CFG_SCROLLBAR_W: f32 = 8.0f32
+priv const CFG_TOOLTIP_WRAP_CHARS: u64 = 44u64
+
+/// Session-only state for the AppleSkin config screen (never persisted to disk).
+@derive(Copy, Eq)
+pub struct ConfigScreenState {
+    /// `true` while the config screen is currently open.
+    pub open: bool
+    /// `true` while waiting for `ChatScreen` to close after `/appleskin`.
+    pub pending_open: bool
+    /// Remaining ticks before discarding a stale `pending_open`.
+    pub pending_ticks: u8
+    /// `true` once the host has acknowledged `MarrowScreen` open (prevents premature close on tick 0).
+    pub host_seen_open: bool
+    /// Grace ticks while waiting for `Ui.open_local_screen` to reflect in `gui_screen_open`.
+    pub open_grace_ticks: u8
+    /// Editable draft copy of `Config` (committed only on `Done`).
+    pub draft: Config
+    /// Vertical scroll offset inside the recessed options well.
+    pub scroll_y: f32
+}
+
+/// Returns a closed `ConfigScreenState`.
+@budget(max_heap_allocs: 0)
+pub fn ConfigScreenState.new() -> ConfigScreenState {
+    ConfigScreenState {
+        open: false
+        pending_open: false
+        pending_ticks: 0u8
+        host_seen_open: false
+        open_grace_ticks: 0u8
+        draft: Config.defaults()
+        scroll_y: 0.0f32
+    }
+}
+
+/// Clears all session-only config screen state (prevents ghost screens on reload/shutdown).
+@budget(max_heap_allocs: 0)
+pub fn ConfigScreenState.reset(mut sc: ConfigScreenState) {
+    sc.open = false
+    sc.pending_open = false
+    sc.pending_ticks = 0u8
+    sc.host_seen_open = false
+    sc.open_grace_ticks = 0u8
+    sc.scroll_y = 0.0f32
+}
+
+/// Outcome returned by `render_config_screen` for one frame.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Keep the screen open with the current draft.
+    None
+    /// Save `draft` to `config/appleskin.bcfg` and close the screen.
+    SaveAndClose
+    /// Discard `draft` and close the screen.
+    CancelAndClose
+}
+
+/// Wraps `text` on ASCII spaces into lines of at most `max_chars` bytes (UTF-8 safe).
+pub fn wrap_tooltip_text(text: str, max_chars: u64) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    let limit: u64 = if max_chars < 12u64 { 12u64 } else { max_chars }
+    let words: Vec<str> = text.split(" ")
+    let cur: str = ""
+    let i: u64 = 0u64
+    while i < words.len() {
+        let w: str = words[i].trim()
+        if w.len() > 0u64 {
+            if cur.len() == 0u64 {
+                cur = w
+            } else if cur.len() + 1u64 + w.len() <= limit {
+                cur.push(" ")
+                cur.push(w)
+            } else {
+                lines.push(cur)
+                cur = w
+            }
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 {
+        lines.push(cur)
+    }
+    lines
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snap_i(v: f32) -> f32 {
+    std.f32.floor(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn point_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
+    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+/// Renders the AppleSkin config screen and returns any requested close/save action.
+pub fn render_config_screen(mut screen: ConfigScreenState) -> ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    if !(vw >= 120.0f32) || !(vh >= 100.0f32) {
+        return .None
+    }
+
+    let th: kit_vanilla.VanillaTheme = kit_vanilla.VanillaTheme.dark()
+
+    // Full-viewport translucent backdrop that captures pointer input.
+    let full_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, vw, vh)
+    marrow.Ui.push_layer(marrow.UiLayer.Popover)
+    marrow.Ui.surface(
+        full_r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: CFG_BACKDROP_RGBA
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+    let _bg: marrow.Interaction = marrow.Ui.sense("appleskin.cfg.backdrop", marrow.UiRole.Panel, "", full_r)
+    marrow.Ui.capture_mouse()
+
+    let panel_w: f32 = snap_i(math.clamp_f32(vw - 24.0f32, 200.0f32, CFG_PANEL_MAX_W))
+    let panel_h: f32 = snap_i(math.clamp_f32(vh - 24.0f32, 120.0f32, CFG_PANEL_MAX_H))
+    let panel_x: f32 = snap_i((vw - panel_w) * 0.5f32)
+    let panel_y: f32 = snap_i((vh - panel_h) * 0.5f32)
+    let panel_r: marrow.Rect = marrow.rect(panel_x, panel_y, panel_w, panel_h)
+
+    // Publish HUD exclusion rect so JEI and other overlays never draw over this panel.
+    marrow.Ui.r#region("appleskin.cfg.panel_region", panel_r, true)
+
+    let title: str = localize_or(LANG_TITLE, "AppleSkin")
+    kit_vanilla.container_panel_sdk(th, "appleskin.cfg.panel", title, panel_r)
+
+    let well_r: marrow.Rect = marrow.rect(
+        panel_x + CFG_PAD,
+        panel_y + CFG_HEADER_H,
+        panel_w - CFG_PAD * 2.0f32,
+        panel_h - CFG_HEADER_H - CFG_FOOTER_H,
+    )
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "appleskin.cfg.well", well_r)
+
+    let content_h: f32 = 8.0f32 * CFG_ROW_H + CFG_SLIDER_ROW_H + 8.0f32
+    let needs_scroll: bool = content_h > inner.h
+    let list_w: f32 = if needs_scroll { inner.w - CFG_SCROLLBAR_W - 2.0f32 } else { inner.w }
+    let list_r: marrow.Rect = marrow.rect(inner.x, inner.y, list_w, inner.h)
+
+    if needs_scroll {
+        let wheel_y: f32 = marrow.Ui.scroll_offset("appleskin.cfg.scroll", inner, content_h, inner.h, 16.0f32)
+        let track_r: marrow.Rect = marrow.rect(inner.x + inner.w - CFG_SCROLLBAR_W, inner.y, CFG_SCROLLBAR_W, inner.h)
+        let next_y: f32 = kit_vanilla.mc_scrollbar_sdk(th, "appleskin.cfg.scrollbar", track_r, inner.h, content_h, wheel_y)
+        if next_y != wheel_y {
+            marrow.Ui.set_scroll_offset("appleskin.cfg.scroll", next_y)
+        }
+        screen.scroll_y = next_y
+    } else {
+        screen.scroll_y = 0.0f32
+    }
+
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let in_list: bool = point_in_rect(mx, my, list_r)
+    let hovered_idx: i32 = -1i32
+
+    marrow.Ui.push_clip(list_r)
+    let row_x: f32 = snap_i(list_r.x + 4.0f32)
+    let row_w: f32 = snap_i(list_r.w - 8.0f32)
+    let cur_y: f32 = snap_i(list_r.y + 3.0f32 - screen.scroll_y)
+
+    let idx: u32 = 0u32
+    while idx < 8u32 {
+        let rr: marrow.Rect = marrow.rect(row_x, cur_y, row_w, CFG_ROW_H)
+        let label: str = localize_or(config_option_lang_key(idx), config_option_fallback_label(idx))
+        let wid: str = config_option_widget_id(idx)
+        let cur_val: bool = config_get_bool(screen.draft, idx)
+        let next_val: bool = kit_vanilla.mc_toggle_sdk(th, wid, label, cur_val, rr)
+        config_set_bool(mut screen.draft, idx, next_val)
+        if in_list && point_in_rect(mx, my, rr) {
+            hovered_idx = idx.to_i32()
+        }
+        cur_y += CFG_ROW_H
+        idx += 1u32
+    }
+
+    // Option 8: maxHudOverlayFlashAlpha notched slider (0.00 .. 1.00, step 0.01).
+    let slider_r: marrow.Rect = marrow.rect(row_x, cur_y + 2.0f32, row_w, CFG_SLIDER_ROW_H - 2.0f32)
+    let base_lbl: str = localize_or(config_option_lang_key(8u32), config_option_fallback_label(8u32))
+    let alpha_txt: str = format_alpha_cfg(screen.draft.max_hud_overlay_flash_alpha)
+    let slider_lbl: str = "${base_lbl}: ${alpha_txt}"
+    let next_alpha: f32 = kit_vanilla.mc_slider_sdk(
+        th,
+        config_option_widget_id(8u32),
+        slider_lbl,
+        screen.draft.max_hud_overlay_flash_alpha,
+        MIN_HUD_OVERLAY_FLASH_ALPHA,
+        MAX_HUD_OVERLAY_FLASH_ALPHA,
+        0.01f32,
+        slider_r,
+    )
+    screen.draft.max_hud_overlay_flash_alpha = clamp01_finite(next_alpha)
+    if in_list && point_in_rect(mx, my, slider_r) {
+        hovered_idx = 8i32
+    }
+    marrow.Ui.pop_clip()
+
+    // Footer buttons: Reset (left), Cancel + Done (right).
+    let btn_y: f32 = snap_i(panel_y + panel_h - 24.0f32)
+    let btn_h: f32 = 18.0f32
+    let reset_w: f32 = 64.0f32
+    let cancel_w: f32 = 64.0f32
+    let done_w: f32 = 72.0f32
+    let gap: f32 = 4.0f32
+
+    let reset_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, btn_y, reset_w, btn_h)
+    let done_r: marrow.Rect = marrow.rect(panel_x + panel_w - CFG_PAD - done_w, btn_y, done_w, btn_h)
+    let cancel_r: marrow.Rect = marrow.rect(done_r.x - gap - cancel_w, btn_y, cancel_w, btn_h)
+
+    let can_reset: bool = !config_is_default(screen.draft)
+    if kit_vanilla.mc_button_sdk(th, "appleskin.cfg.reset", "Reset", can_reset, reset_r) {
+        screen.draft = Config.defaults()
+    }
+    let action: ConfigScreenAction = .None
+    if kit_vanilla.mc_button_sdk(th, "appleskin.cfg.cancel", "Cancel", true, cancel_r) {
+        action = .CancelAndClose
+    }
+    if kit_vanilla.mc_button_sdk(th, "appleskin.cfg.done", "Done", true, done_r) {
+        action = .SaveAndClose
+    }
+
+    if hovered_idx >= 0i32 && hovered_idx < CONFIG_OPTION_COUNT.to_i32() {
+        let hi: u32 = hovered_idx.to_u32()
+        let tip_title: str = localize_or(config_option_lang_key(hi), config_option_fallback_label(hi))
+        let tip_body: str = localize_or(config_option_tooltip_key(hi), config_option_fallback_tooltip(hi))
+        let wrapped: Vec<str> = wrap_tooltip_text(tip_body, CFG_TOOLTIP_WRAP_CHARS)
+        kit_vanilla.mc_tooltip_themed_sdk(th, "appleskin.cfg.tooltip", tip_title, wrapped.view_of())
+    }
+
+    marrow.Ui.pop_layer()
+    action
+}

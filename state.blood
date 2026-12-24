@@ -1,0 +1,92 @@
+namespace appleskin
+
+// Runtime-anchored mod state using SDK v3 `marrow.StateLease` over an 8-byte
+// `std.Box<LiveState>` wrapper so hook stack frames stay tiny (well under the
+// 128 KiB Windows JVM render-thread budget).
+
+/// Complete mutable runtime state for AppleSkin (heap-allocated inside `StateAnchor`).
+pub struct LiveState {
+    /// Cached client configuration (loaded from `config/appleskin.bcfg`).
+    pub config: Config
+    /// Cached host `hud.hidden` (F1) flag, refreshed on `on_config_reload` and `on_client_tick`.
+    pub hud_hidden: bool
+    /// Cached host `ui.mc_pause_screen` flag.
+    pub pause_screen_open: bool
+    /// `true` once `config` has been loaded from `marrow.Save`.
+    pub config_loaded: bool
+    /// Pulsing alpha oscillator for held-food HUD previews.
+    pub flash: FlashState
+    /// Preallocated vanilla health/food icon offset cache.
+    pub offsets: BarOffsets
+    /// Client-side mirror of server-synced saturation, exhaustion, and `naturalRegeneration`.
+    pub client_sync: ClientSyncState
+    /// Server-side delta-throttled sync tracker (bounded to `MAX_TRACKED_PLAYERS`).
+    pub server_sync: ServerSyncTracker
+    /// Session-only in-game config screen state (never persisted).
+    pub config_screen: ConfigScreenState
+    /// Monotonic client-side tick counter (used only until core exposes `Hud.getGuiTicks()`).
+    pub client_ticks: i32
+}
+
+/// 8-byte `std.hot` anchor holding a heap-boxed `LiveState`.
+pub struct StateAnchor {
+    /// Heap-allocated `LiveState`.
+    pub inner: std.Box<LiveState>
+}
+
+/// Allocates a fresh `LiveState` with default config and preallocated buffers.
+pub fn LiveState.new() -> LiveState {
+    LiveState {
+        config: Config.defaults()
+        hud_hidden: false
+        pause_screen_open: false
+        config_loaded: false
+        flash: FlashState.new()
+        offsets: BarOffsets.new()
+        client_sync: ClientSyncState.new()
+        server_sync: ServerSyncTracker.new()
+        config_screen: ConfigScreenState.new()
+        client_ticks: 0i32
+    }
+}
+
+/// Clears all transient per-world and session-only UI state while keeping `config`.
+@budget(max_heap_allocs: 0)
+pub fn LiveState.reset_session(mut st: LiveState) {
+    st.flash.reset()
+    st.offsets.reset()
+    st.client_sync.reset()
+    st.server_sync.reset()
+    st.config_screen.reset()
+    st.client_ticks = 0i32
+}
+
+/// Creates a new `StateAnchor` boxing a fresh `LiveState`.
+pub fn StateAnchor.new() -> StateAnchor {
+    StateAnchor { inner: std.Box.new<LiveState>(LiveState.new()) }
+}
+
+/// Claims the calling mod's `StateAnchor`, initializing it lazily if missing.
+pub fn claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    marrow.state_claim<StateAnchor>(|| StateAnchor.new())
+}
+
+/// Attempts to claim an already-initialized `StateAnchor` without allocating.
+pub fn try_claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    match marrow.state_try_claim<StateAnchor>() {
+        .Ready { lease } => .Some(move lease),
+        .Missing => .None,
+        .Busy => .None,
+    }
+}
+
+/// Releases a previously claimed `StateAnchor` lease.
+@budget(max_heap_allocs: 0)
+pub fn release_state(move lease: marrow.StateLease<StateAnchor>) {
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Drops the anchored `StateAnchor` and clears the mod's state slot handle.
+pub fn drop_state() needs { marrow.Core } {
+    marrow.state_drop<StateAnchor>()
+}

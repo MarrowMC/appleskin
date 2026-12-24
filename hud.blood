@@ -1,0 +1,729 @@
+namespace appleskin
+
+// HUD overlay and underlay geometry, flash animation, vanilla PRNG bar-offset
+// cache, and `marrow.Ui` sprite emission matching upstream `HUDOverlayHandler`
+// and Minecraft 26.4.1 `net.minecraft.client.gui.Hud`.
+
+/// Number of hunger shanks in the vanilla food bar.
+pub const FOOD_BAR_COUNT: u64 = 10u64
+
+/// Number of hearts per row in the vanilla health bar.
+pub const HEARTS_PER_ROW: i32 = 10i32
+
+/// Upper cap on rendered heart slots (matches upstream `OffsetsCache` guard of `1000`).
+pub const MAX_HEALTH_BARS: i32 = 1000i32
+
+/// Fixed alpha of the exhaustion underlay strip (upstream `0.75F`).
+pub const EXHAUSTION_UNDERLAY_ALPHA: f32 = 0.75f32
+
+/// Faint background-sprite alpha multiplier for flashing hunger/health previews (`0.25F`).
+pub const PREVIEW_BG_ALPHA_FACTOR: f32 = 0.25f32
+
+/// Per-client-tick step of `unclamped_flash_alpha` (`0.125F`).
+pub const FLASH_ALPHA_STEP: f32 = 0.125f32
+
+/// Upper reversal bound of `unclamped_flash_alpha` (`1.5F`).
+pub const FLASH_ALPHA_MAX_UNCLAMPED: f32 = 1.5f32
+
+/// Lower reversal bound of `unclamped_flash_alpha` (`-0.5F`).
+pub const FLASH_ALPHA_MIN_UNCLAMPED: f32 = -0.5f32
+
+/// Vanilla HUD bar anchor coordinates in logical GUI pixels (`Hud.extractPlayerHealth`).
+@derive(Copy, Eq)
+pub struct HudBarAnchors {
+    /// Left edge of the health bar (`gui_width / 2 - 91`).
+    pub health_left: i32
+    /// Right edge of the hunger bar (`gui_width / 2 + 91`).
+    pub food_right: i32
+    /// Top edge of both the bottom health row and the hunger bar (`gui_height - 39`).
+    pub top: i32
+}
+
+/// Computes vanilla `Hud.extractPlayerHealth` anchors from ceiled logical GUI dimensions.
+@budget(max_heap_allocs: 0)
+pub fn compute_vanilla_hud_anchors(gui_width: i32, gui_height: i32) -> HudBarAnchors {
+    let half_w: i32 = gui_width / 2i32
+    HudBarAnchors {
+        health_left: half_w - 91i32
+        food_right: half_w + 91i32
+        top: gui_height - 39i32
+    }
+}
+
+/// Pulsing alpha oscillator for held-food HUD overlays, matching upstream `HUDOverlayHandler`.
+@derive(Copy, Eq)
+pub struct FlashState {
+    /// Unclamped triangle-wave value sweeping `[-0.5, 1.5]`.
+    pub unclamped: f32
+    /// Clamped alpha scaled by `maxHudOverlayFlashAlpha` in `[0.0, 1.0]`.
+    pub alpha: f32
+    /// Step direction (`1` rising, `-1` falling).
+    pub dir: i8
+}
+
+/// Returns a reset `FlashState` (`alpha = 0.0`, rising).
+@budget(max_heap_allocs: 0)
+pub fn FlashState.new() -> FlashState {
+    FlashState {
+        unclamped: 0.0f32
+        alpha: 0.0f32
+        dir: 1i8
+    }
+}
+
+/// Resets the flash oscillator to `0.0` (called when no consumable food is held).
+@budget(max_heap_allocs: 0)
+pub fn FlashState.reset(mut fl: FlashState) {
+    fl.unclamped = 0.0f32
+    fl.alpha = 0.0f32
+    fl.dir = 1i8
+}
+
+/// Advances the flash oscillator by one client tick, matching `HUDOverlayHandler.onClientTick`.
+@budget(max_heap_allocs: 0)
+pub fn FlashState.step(mut fl: FlashState, max_flash_alpha: f32) {
+    let step_dir: f32 = if fl.dir < 0i8 { -1.0f32 } else { 1.0f32 }
+    let next: f32 = fl.unclamped + step_dir * FLASH_ALPHA_STEP
+    fl.unclamped = next
+    if next >= FLASH_ALPHA_MAX_UNCLAMPED {
+        fl.dir = -1i8
+    } else if next <= FLASH_ALPHA_MIN_UNCLAMPED {
+        fl.dir = 1i8
+    }
+    let wave: f32 = clamp01_finite(fl.unclamped)
+    let cap: f32 = if std.f32.is_finite(max_flash_alpha) {
+        clamp01_finite(max_flash_alpha)
+    } else {
+        DEFAULT_MAX_HUD_OVERLAY_FLASH_ALPHA
+    }
+    fl.alpha = wave * cap
+}
+
+/// One pixel-snapped sprite blit command emitted by HUD or tooltip planners.
+@derive(Copy, Eq)
+pub struct SpriteQuad {
+    /// Canonical `xxh64` sprite key passed to `marrow.Ui.sprite`.
+    pub sprite_key: u64
+    /// Source U coordinate in texels.
+    pub src_x: i32
+    /// Source V coordinate in texels.
+    pub src_y: i32
+    /// Source width in texels.
+    pub src_w: i32
+    /// Source height in texels.
+    pub src_h: i32
+    /// Destination X in logical GUI pixels.
+    pub dst_x: i32
+    /// Destination Y in logical GUI pixels.
+    pub dst_y: i32
+    /// Destination width in logical GUI pixels.
+    pub dst_w: i32
+    /// Destination height in logical GUI pixels.
+    pub dst_h: i32
+    /// Canonical Marrow `0xRRGGBBAA` tint.
+    pub tint_rgba: u32
+}
+
+/// Returns a zeroed `SpriteQuad`.
+@budget(max_heap_allocs: 0)
+pub fn sprite_quad_empty() -> SpriteQuad {
+    SpriteQuad {
+        sprite_key: 0u64
+        src_x: 0i32
+        src_y: 0i32
+        src_w: 0i32
+        src_h: 0i32
+        dst_x: 0i32
+        dst_y: 0i32
+        dst_w: 0i32
+        dst_h: 0i32
+        tint_rgba: 0u32
+    }
+}
+
+/// Reusable, zero-steady-state-allocation cache of vanilla health and hunger icon
+/// offsets, matching Minecraft 26.4.1 `Hud.extractPlayerHealth` / `extractHearts` /
+/// `extractFood` and upstream `HUDOverlayHandler.OffsetsCache`.
+///
+/// Both bars are generated together from the same `JavaRandom` seeded with
+/// `(long) (gui_ticks * 312871)` because low-health heart jitter advances the
+/// PRNG immediately before hunger-bar jitter consumes it.
+pub struct BarOffsets {
+    /// Offsets for the 10 hunger shanks relative to `(food_right, top)`.
+    pub food: [IntPoint; 10]
+    /// Preallocated offsets for up to `MAX_HEALTH_BARS` hearts relative to `(health_left, top)`.
+    pub health: Vec<IntPoint>
+    /// Number of valid entries in `health` (`0..=MAX_HEALTH_BARS`).
+    pub health_count: u32
+    /// Last `gui_ticks` used to populate this cache.
+    pub last_gui_tick: i32
+    /// Whether `generate` has run at least once.
+    pub valid: bool
+}
+
+/// Creates a `BarOffsets` preallocated to `MAX_HEALTH_BARS` so `generate` never allocates.
+pub fn BarOffsets.new() -> BarOffsets {
+    let cap: u64 = MAX_HEALTH_BARS.to_u64()
+    let health: Vec<IntPoint> = Vec.with_capacity<IntPoint>(cap)
+    let i: u64 = 0u64
+    while i < cap {
+        health.push(int_point_zero())
+        i += 1u64
+    }
+    let food: [IntPoint; 10] = [int_point_zero(); 10]
+    let f: u64 = 0u64
+    while f < FOOD_BAR_COUNT {
+        food[f] = IntPoint { x: -(f.to_i32() * 8i32) - 9i32, y: 0i32 }
+        f += 1u64
+    }
+    BarOffsets {
+        food
+        health
+        health_count: 0u32
+        last_gui_tick: 0i32
+        valid: false
+    }
+}
+
+/// Resets `self` to unpopulated default (non-jittered) offsets.
+@budget(max_heap_allocs: 0)
+pub fn BarOffsets.reset(mut bo: BarOffsets) {
+    let f: u64 = 0u64
+    while f < FOOD_BAR_COUNT {
+        bo.food[f] = IntPoint { x: -(f.to_i32() * 8i32) - 9i32, y: 0i32 }
+        f += 1u64
+    }
+    bo.health_count = 0u32
+    bo.last_gui_tick = 0i32
+    bo.valid = false
+}
+
+/// Recomputes health and food icon offsets for `gui_ticks` with zero heap allocations.
+///
+/// Matches Minecraft 26.4.1 `Hud.extractPlayerHealth` and `Hud.extractHearts`:
+/// - `health_max = max(max_health, max(display_health, ceil(health)))`
+/// - `heart_slots = ceil(health_max / 2) + ceil(ceil(absorption) / 2)` (disabled if `> 1000` or non-finite)
+/// - `health_rows = ceil((health_max + ceil(absorption)) / 2 / 10)`
+/// - `row_height = max(10 - (health_rows - 2), 3)`
+/// - low-health shake triggers when `ceil(health) + ceil(absorption) <= 4`
+/// - hunger shake triggers when `saturation <= 0.0 && gui_ticks % (food_level * 3 + 1) == 0`
+@budget(max_heap_allocs: 0)
+pub fn BarOffsets.generate(
+    mut bo: BarOffsets,
+    gui_ticks: i32,
+    health: f32,
+    display_health: i32,
+    max_health: f32,
+    absorption: f32,
+    food_level: i32,
+    saturation: f32,
+    animate: bool,
+) {
+    let safe_food: i32 = if food_level < 0i32 { 0i32 } else if food_level > 20i32 { 20i32 } else { food_level }
+    let valid_hp: bool = std.f32.is_finite(health)
+        && std.f32.is_finite(max_health)
+        && std.f32.is_finite(absorption)
+        && max_health >= 0.0f32
+        && absorption >= 0.0f32
+        && max_health <= 4000.0f32
+        && absorption <= 4000.0f32
+
+    let health_bars: i32 = 0i32
+    let health_row_height: i32 = 10i32
+    let ceil_hp: i32 = 0i32
+    let ceil_abs: i32 = 0i32
+
+    if valid_hp {
+        let hp_clamped: f64 = if health <= 0.0f32 { 0.0f64 } else if health > 4000.0f32 { 4000.0f64 } else { health.to_f64() }
+        ceil_hp = std.f64.ceil(hp_clamped).to_i32()
+        ceil_abs = std.f64.ceil(absorption.to_f64()).to_i32()
+        let disp: i32 = if display_health > ceil_hp {
+            if display_health > 4000i32 { 4000i32 } else { display_health }
+        } else {
+            ceil_hp
+        }
+        let eff_max: f64 = if max_health.to_f64() > disp.to_f64() { max_health.to_f64() } else { disp.to_f64() }
+        let base_hearts: i32 = std.f64.ceil(eff_max / 2.0f64).to_i32()
+        let abs_hearts: i32 = std.f64.ceil(ceil_abs.to_f64() / 2.0f64).to_i32()
+        let total: i32 = base_hearts + abs_hearts
+        if total >= 0i32 && total <= MAX_HEALTH_BARS {
+            health_bars = total
+            let rows_f: f32 = ((eff_max.to_f32() + ceil_abs.to_f32()) / 2.0f32) / 10.0f32
+            let rows: i32 = std.f64.ceil(rows_f.to_f64()).to_i32()
+            let rh: i32 = 10i32 - (rows - 2i32)
+            health_row_height = if rh < 3i32 { 3i32 } else { rh }
+        }
+    }
+
+    let anim_health: bool = false
+    let anim_food: bool = false
+    if animate {
+        let sat_empty: bool = !std.f32.is_finite(saturation) || saturation <= 0.0f32
+        let period: i32 = safe_food * 3i32 + 1i32
+        anim_food = sat_empty && (gui_ticks % period) == 0i32
+        anim_health = valid_hp && (ceil_hp + ceil_abs) <= 4i32
+    }
+
+    let rng: JavaRandom = JavaRandom.from_seed(0i64)
+    rng.set_hud_tick_seed(gui_ticks)
+
+    bo.health_count = health_bars.to_u32()
+    let i: i32 = health_bars - 1i32
+    while i >= 0i32 {
+        let row: i32 = i / HEARTS_PER_ROW
+        let col: i32 = i % HEARTS_PER_ROW
+        let x: i32 = col * 8i32
+        let y: i32 = -(row * health_row_height)
+        if anim_health {
+            y += rng.next_int(2i32)
+        }
+        bo.health[i.to_u64()] = IntPoint { x, y }
+        i -= 1i32
+    }
+
+    let f: u64 = 0u64
+    while f < FOOD_BAR_COUNT {
+        let x: i32 = -(f.to_i32() * 8i32) - 9i32
+        let y: i32 = 0i32
+        if anim_food {
+            y += rng.next_int(3i32) - 1i32
+        }
+        bo.food[f] = IntPoint { x, y }
+        f += 1u64
+    }
+
+    bo.last_gui_tick = gui_ticks
+    bo.valid = true
+}
+
+/// Returns `true` when at least one HUD overlay (excluding exhaustion underlay) is enabled.
+@budget(max_heap_allocs: 0)
+pub fn should_render_any_overlays(cfg: Config) -> bool {
+    cfg.show_food_values_hud_overlay || cfg.show_saturation_hud_overlay || cfg.show_food_health_hud_overlay
+}
+
+/// Returns `true` when the estimated-health overlay should render, matching upstream
+/// `HUDOverlayHandler.shouldShowEstimatedHealth`.
+@budget(max_heap_allocs: 0)
+pub fn should_show_estimated_health(
+    cfg: Config,
+    health_bar_count: u32,
+    difficulty: u8,
+    food_level: i32,
+    effects: [marrow.ActiveEffect],
+) -> bool {
+    if !cfg.show_food_health_hud_overlay {
+        return false
+    }
+    if health_bar_count == 0u32 {
+        return false
+    }
+    if difficulty == marrow.DIFFICULTY_PEACEFUL {
+        return false
+    }
+    if food_level >= MIN_REGEN_FOOD_LEVEL {
+        return false
+    }
+    if has_active_effect(effects, effect_poison_hash()) {
+        return false
+    }
+    if has_active_effect(effects, effect_wither_hash()) {
+        return false
+    }
+    if has_active_effect(effects, effect_regeneration_hash()) {
+        return false
+    }
+    true
+}
+
+/// Computes the saturation gained preview amount, matching upstream `HUDOverlayHandler.onRenderFood`:
+/// clamps `cur_saturation + food_saturation` against `cur_food + food_hunger` (and `20`).
+@budget(max_heap_allocs: 0)
+pub fn compute_saturation_gained(
+    cur_food: i32,
+    cur_saturation: f32,
+    food_hunger: i32,
+    food_saturation: f32,
+) -> f32 {
+    if !std.f32.is_finite(cur_saturation) || !std.f32.is_finite(food_saturation) {
+        return 0.0f32
+    }
+    let new_food_i64: i64 = cur_food.to_i64() + food_hunger.to_i64()
+    let new_food: f32 = if new_food_i64 <= 0i64 {
+        0.0f32
+    } else if new_food_i64 >= 20i64 {
+        20.0f32
+    } else {
+        new_food_i64.to_f32()
+    }
+    let new_sat: f32 = cur_saturation + food_saturation
+    if new_sat > new_food {
+        new_food - cur_saturation
+    } else {
+        food_saturation
+    }
+}
+
+/// Returns the `icons.png` U-coordinate (`0`, `9`, `18`, or `27`) for a single
+/// saturation shank with `effective_bar = (modified_saturation / 2.0) - i`.
+@budget(max_heap_allocs: 0)
+pub fn saturation_hud_icon_u(effective_bar: f32) -> i32 {
+    if effective_bar >= 1.0f32 {
+        3i32 * HUD_ICON_SIZE
+    } else if effective_bar > 0.5f32 {
+        2i32 * HUD_ICON_SIZE
+    } else if effective_bar > 0.25f32 {
+        HUD_ICON_SIZE
+    } else {
+        0i32
+    }
+}
+
+/// Plans the exhaustion underlay quad (at most 1 quad) drawn behind the hunger bar.
+/// Returns `.None` when `width <= 0` or `exhaustion` is non-finite.
+@budget(max_heap_allocs: 0)
+pub fn plan_exhaustion_underlay(exhaustion: f32, right: i32, top: i32) -> Option<SpriteQuad> {
+    if !std.f32.is_finite(exhaustion) || exhaustion <= 0.0f32 {
+        return .None
+    }
+    let ratio: f32 = clamp01_finite(exhaustion / MAX_EXHAUSTION)
+    let width: i32 = std.f32.floor(ratio * EXHAUSTION_BAR_WIDTH.to_f32()).to_i32()
+    if width <= 0i32 {
+        return .None
+    }
+    let w: i32 = if width > EXHAUSTION_BAR_WIDTH { EXHAUSTION_BAR_WIDTH } else { width }
+    .Some(SpriteQuad {
+        sprite_key: mod_icons_key()
+        src_x: EXHAUSTION_BAR_WIDTH - w
+        src_y: EXHAUSTION_HUD_V
+        src_w: w
+        src_h: EXHAUSTION_BAR_HEIGHT
+        dst_x: right - w
+        dst_y: top
+        dst_w: w
+        dst_h: EXHAUSTION_BAR_HEIGHT
+        tint_rgba: rgba_from_f32(1.0f32, 1.0f32, 1.0f32, EXHAUSTION_UNDERLAY_ALPHA)
+    })
+}
+
+/// Writes up to `10` saturation overlay `SpriteQuad`s into `out` and returns the count written.
+/// Matches upstream `HUDOverlayHandler.drawSaturationOverlay` (`saturation_gained == 0.0` draws
+/// current saturation; non-zero draws only the gained tail starting at `floor(saturation_level / 2)`).
+@budget(max_heap_allocs: 0)
+pub fn plan_saturation_overlay(
+    saturation_gained: f32,
+    saturation_level: f32,
+    right: i32,
+    top: i32,
+    alpha: f32,
+    food_offsets: [IntPoint; 10],
+    mut out: [SpriteQuad],
+) -> u64 {
+    if !std.f32.is_finite(saturation_level) || !std.f32.is_finite(saturation_gained) || !std.f32.is_finite(alpha) {
+        return 0u64
+    }
+    let sum: f32 = saturation_level + saturation_gained
+    if sum <= 0.0f32 {
+        return 0u64
+    }
+    let tint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, alpha)
+    if (tint & 0xFFu32) == 0u32 {
+        return 0u64
+    }
+    let modified: f32 = if sum > 20.0f32 { 20.0f32 } else { sum }
+    let end_bar: i32 = std.f64.ceil((modified / 2.0f32).to_f64()).to_i32()
+    let start_bar: i32 = if saturation_gained != 0.0f32 {
+        let half: f32 = saturation_level / 2.0f32
+        if half <= 0.0f32 { 0i32 } else if half >= 10.0f32 { 10i32 } else { std.f32.floor(half).to_i32() }
+    } else {
+        0i32
+    }
+    let key: u64 = mod_icons_key()
+    let written: u64 = 0u64
+    let i: i32 = start_bar
+    while i < end_bar && i < 10i32 && written < out.len() {
+        let off: IntPoint = food_offsets[i.to_u64()]
+        let eff: f32 = (modified / 2.0f32) - i.to_f32()
+        let u: i32 = saturation_hud_icon_u(eff)
+        out[written] = SpriteQuad {
+            sprite_key: key
+            src_x: u
+            src_y: SATURATION_HUD_V
+            src_w: HUD_ICON_SIZE
+            src_h: HUD_ICON_SIZE
+            dst_x: right + off.x
+            dst_y: top + off.y
+            dst_w: HUD_ICON_SIZE
+            dst_h: HUD_ICON_SIZE
+            tint_rgba: tint
+        }
+        written += 1u64
+        i += 1i32
+    }
+    written
+}
+
+/// Writes up to `20` hunger-restored preview `SpriteQuad`s (faint empty background +
+/// half/full icon per shank) into `out` and returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn plan_hunger_overlay(
+    hunger_restored: i32,
+    food_level: i32,
+    right: i32,
+    top: i32,
+    alpha: f32,
+    use_rotten: bool,
+    food_offsets: [IntPoint; 10],
+    mut out: [SpriteQuad],
+) -> u64 {
+    if hunger_restored <= 0i32 || !std.f32.is_finite(alpha) {
+        return 0u64
+    }
+    let fg_tint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, alpha)
+    if (fg_tint & 0xFFu32) == 0u32 {
+        return 0u64
+    }
+    let bg_tint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, alpha * PREVIEW_BG_ALPHA_FACTOR)
+    let sum: i64 = food_level.to_i64() + hunger_restored.to_i64()
+    let modified: i32 = if sum <= 0i64 { 0i32 } else if sum >= 20i64 { 20i32 } else { sum.to_i32() }
+    let start_bar: i32 = if food_level <= 0i32 { 0i32 } else if food_level >= 20i32 { 10i32 } else { food_level / 2i32 }
+    let end_bar: i32 = (modified + 1i32) / 2i32
+
+    let bg_key: u64 = food_sprite_key(use_rotten, FoodType.Empty)
+    let half_key: u64 = food_sprite_key(use_rotten, FoodType.Half)
+    let full_key: u64 = food_sprite_key(use_rotten, FoodType.Full)
+
+    let written: u64 = 0u64
+    let i: i32 = start_bar
+    while i < end_bar && i < 10i32 {
+        let off: IntPoint = food_offsets[i.to_u64()]
+        let x: i32 = right + off.x
+        let y: i32 = top + off.y
+        if (bg_tint & 0xFFu32) != 0u32 && written < out.len() {
+            out[written] = SpriteQuad {
+                sprite_key: bg_key
+                src_x: 0i32
+                src_y: 0i32
+                src_w: HUD_ICON_SIZE
+                src_h: HUD_ICON_SIZE
+                dst_x: x
+                dst_y: y
+                dst_w: HUD_ICON_SIZE
+                dst_h: HUD_ICON_SIZE
+                tint_rgba: bg_tint
+            }
+            written += 1u64
+        }
+        if written < out.len() {
+            let is_half: bool = i * 2i32 + 1i32 == modified
+            out[written] = SpriteQuad {
+                sprite_key: if is_half { half_key } else { full_key }
+                src_x: 0i32
+                src_y: 0i32
+                src_w: HUD_ICON_SIZE
+                src_h: HUD_ICON_SIZE
+                dst_x: x
+                dst_y: y
+                dst_w: HUD_ICON_SIZE
+                dst_h: HUD_ICON_SIZE
+                tint_rgba: fg_tint
+            }
+            written += 1u64
+        }
+        i += 1i32
+    }
+    written
+}
+
+/// Writes estimated-health preview `SpriteQuad`s (faint container + half/full heart
+/// per restored heart slot) into `out` and returns the count written.
+@budget(max_heap_allocs: 0)
+pub fn plan_health_overlay(
+    health: f32,
+    modified_health: f32,
+    hardcore: bool,
+    left: i32,
+    top: i32,
+    alpha: f32,
+    health_offsets: [IntPoint],
+    mut out: [SpriteQuad],
+) -> u64 {
+    if !std.f32.is_finite(health)
+        || !std.f32.is_finite(modified_health)
+        || !std.f32.is_finite(alpha)
+        || modified_health <= health
+        || modified_health <= 0.0f32
+    {
+        return 0u64
+    }
+    let fg_tint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, alpha)
+    if (fg_tint & 0xFFu32) == 0u32 {
+        return 0u64
+    }
+    let bg_tint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, alpha * PREVIEW_BG_ALPHA_FACTOR)
+    let cap_hp: f64 = (MAX_HEALTH_BARS * 2i32).to_f64()
+    let mod_d: f64 = if modified_health.to_f64() > cap_hp { cap_hp } else { modified_health.to_f64() }
+    let cur_d: f64 = if health <= 0.0f32 { 0.0f64 } else if health.to_f64() > cap_hp { cap_hp } else { health.to_f64() }
+
+    let fixed_mod: i32 = std.f64.ceil(mod_d).to_i32()
+    let start_bar: i32 = std.f64.floor(std.f64.ceil(cur_d) / 2.0f64).to_i32()
+    let end_bar: i32 = std.f64.ceil(mod_d / 2.0f64).to_i32()
+
+    let bg_key: u64 = heart_sprite_key(hardcore, HeartType.Container)
+    let half_key: u64 = heart_sprite_key(hardcore, HeartType.Half)
+    let full_key: u64 = heart_sprite_key(hardcore, HeartType.Full)
+
+    let written: u64 = 0u64
+    let i: i32 = if start_bar < 0i32 { 0i32 } else { start_bar }
+    while i < end_bar && i.to_u64() < health_offsets.len() {
+        let off: IntPoint = health_offsets[i.to_u64()]
+        let x: i32 = left + off.x
+        let y: i32 = top + off.y
+        if (bg_tint & 0xFFu32) != 0u32 && written < out.len() {
+            out[written] = SpriteQuad {
+                sprite_key: bg_key
+                src_x: 0i32
+                src_y: 0i32
+                src_w: HUD_ICON_SIZE
+                src_h: HUD_ICON_SIZE
+                dst_x: x
+                dst_y: y
+                dst_w: HUD_ICON_SIZE
+                dst_h: HUD_ICON_SIZE
+                tint_rgba: bg_tint
+            }
+            written += 1u64
+        }
+        if written < out.len() {
+            let is_half: bool = i * 2i32 + 1i32 == fixed_mod
+            out[written] = SpriteQuad {
+                sprite_key: if is_half { half_key } else { full_key }
+                src_x: 0i32
+                src_y: 0i32
+                src_w: HUD_ICON_SIZE
+                src_h: HUD_ICON_SIZE
+                dst_x: x
+                dst_y: y
+                dst_w: HUD_ICON_SIZE
+                dst_h: HUD_ICON_SIZE
+                tint_rgba: fg_tint
+            }
+            written += 1u64
+        }
+        i += 1i32
+    }
+    written
+}
+
+/// Emits a slice of `SpriteQuad`s through `marrow.Ui.sprite`, returning how many succeeded.
+pub fn emit_sprite_quads(quads: [SpriteQuad]) -> u32 needs { marrow.Ui } {
+    let ok_count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < quads.len() {
+        let q: SpriteQuad = quads[i]
+        let src: marrow.Rect = marrow.rect(q.src_x.to_f32(), q.src_y.to_f32(), q.src_w.to_f32(), q.src_h.to_f32())
+        let dst: marrow.Rect = marrow.rect(q.dst_x.to_f32(), q.dst_y.to_f32(), q.dst_w.to_f32(), q.dst_h.to_f32())
+        if marrow.Ui.sprite(q.sprite_key, src, dst, q.tint_rgba) {
+            ok_count += 1u32
+        }
+        i += 1u64
+    }
+    ok_count
+}
+
+/// Draws the golden saturation overlay directly through `marrow.Ui.sprite`.
+pub fn draw_saturation_overlay(
+    saturation_gained: f32,
+    saturation_level: f32,
+    right: i32,
+    top: i32,
+    alpha: f32,
+    food_offsets: [IntPoint; 10],
+) -> u32 needs { marrow.Ui } {
+    let quads: [SpriteQuad; 10] = [sprite_quad_empty(); 10]
+    let n: u64 = plan_saturation_overlay(saturation_gained, saturation_level, right, top, alpha, food_offsets, mut quads)
+    if n == 0u64 {
+        return 0u32
+    }
+    emit_sprite_quads(quads[0u64..n])
+}
+
+/// Draws the exhaustion underlay directly through `marrow.Ui.sprite`.
+/// Call ONLY from a pre-food HUD underlay phase (never from a post-GUI pass).
+pub fn draw_exhaustion_underlay(exhaustion: f32, right: i32, top: i32) -> bool needs { marrow.Ui } {
+    let .Some(q) = plan_exhaustion_underlay(exhaustion, right, top) else {
+        return false
+    }
+    let arr: [SpriteQuad; 1] = [q]
+    emit_sprite_quads(arr) == 1u32
+}
+
+/// Draws the flashing hunger-restored preview overlay through `marrow.Ui.sprite`.
+pub fn draw_hunger_overlay(
+    hunger_restored: i32,
+    food_level: i32,
+    right: i32,
+    top: i32,
+    alpha: f32,
+    use_rotten: bool,
+    food_offsets: [IntPoint; 10],
+) -> u32 needs { marrow.Ui } {
+    let quads: [SpriteQuad; 20] = [sprite_quad_empty(); 20]
+    let n: u64 = plan_hunger_overlay(hunger_restored, food_level, right, top, alpha, use_rotten, food_offsets, mut quads)
+    if n == 0u64 {
+        return 0u32
+    }
+    emit_sprite_quads(quads[0u64..n])
+}
+
+/// Draws the flashing estimated-health preview overlay through `marrow.Ui.sprite`
+/// in bounded 64-quad stack chunks (zero heap allocations even for 1000 hearts).
+pub fn draw_health_overlay(
+    health: f32,
+    modified_health: f32,
+    hardcore: bool,
+    left: i32,
+    top: i32,
+    alpha: f32,
+    health_offsets: [IntPoint],
+) -> u32 needs { marrow.Ui } {
+    if !std.f32.is_finite(health)
+        || !std.f32.is_finite(modified_health)
+        || !std.f32.is_finite(alpha)
+        || modified_health <= health
+        || modified_health <= 0.0f32
+    {
+        return 0u32
+    }
+    let fg_tint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, alpha)
+    if (fg_tint & 0xFFu32) == 0u32 {
+        return 0u32
+    }
+    let bg_tint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, alpha * PREVIEW_BG_ALPHA_FACTOR)
+    let cap_hp: f64 = (MAX_HEALTH_BARS * 2i32).to_f64()
+    let mod_d: f64 = if modified_health.to_f64() > cap_hp { cap_hp } else { modified_health.to_f64() }
+    let cur_d: f64 = if health <= 0.0f32 { 0.0f64 } else if health.to_f64() > cap_hp { cap_hp } else { health.to_f64() }
+    let fixed_mod: i32 = std.f64.ceil(mod_d).to_i32()
+    let start_bar: i32 = std.f64.floor(std.f64.ceil(cur_d) / 2.0f64).to_i32()
+    let end_bar: i32 = std.f64.ceil(mod_d / 2.0f64).to_i32()
+    let bg_key: u64 = heart_sprite_key(hardcore, HeartType.Container)
+    let half_key: u64 = heart_sprite_key(hardcore, HeartType.Half)
+    let full_key: u64 = heart_sprite_key(hardcore, HeartType.Full)
+    let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 9.0f32, 9.0f32)
+
+    let ok_count: u32 = 0u32
+    let i: i32 = if start_bar < 0i32 { 0i32 } else { start_bar }
+    while i < end_bar && i.to_u64() < health_offsets.len() {
+        let off: IntPoint = health_offsets[i.to_u64()]
+        let dst: marrow.Rect = marrow.rect((left + off.x).to_f32(), (top + off.y).to_f32(), 9.0f32, 9.0f32)
+        if (bg_tint & 0xFFu32) != 0u32 && marrow.Ui.sprite(bg_key, src, dst, bg_tint) {
+            ok_count += 1u32
+        }
+        let is_half: bool = i * 2i32 + 1i32 == fixed_mod
+        if marrow.Ui.sprite(if is_half { half_key } else { full_key }, src, dst, fg_tint) {
+            ok_count += 1u32
+        }
+        i += 1i32
+    }
+    ok_count
+}

@@ -1,0 +1,112 @@
+namespace appleskin
+
+// Explicit, reflection-free Blood equivalents of upstream `squeek.appleskin.api.event.*`.
+//
+// Downstream Blood mods or packs can inspect, modify, or cancel these value
+// structs directly when composing AppleSkin's food query, HUD, and tooltip helpers.
+
+/// Event payload allowing callers to customize displayed food values for a stack,
+/// matching upstream `FoodValuesEvent`.
+@derive(Copy, Eq)
+pub struct FoodValuesEvent {
+    /// Acting player entity ID (`0` when unavailable).
+    pub player_id: u32
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash.
+    pub item_hash: u64
+    /// Interned component metadata ID (`0` when default).
+    pub meta_id: u32
+    /// Default `minecraft:food` values read from the stack.
+    pub default_food: FoodProperties
+    /// Modified `minecraft:food` values to display.
+    pub modified_food: FoodProperties
+}
+
+/// Cancellable exhaustion underlay render event, matching `HUDOverlayEvent.Exhaustion`.
+@derive(Copy, Eq)
+pub struct ExhaustionOverlayEvent {
+    /// Current exhaustion level.
+    pub exhaustion: f32
+    /// Right-edge X coordinate of the hunger bar in logical GUI pixels.
+    pub x: i32
+    /// Top-edge Y coordinate of the hunger bar in logical GUI pixels.
+    pub y: i32
+    /// Set to `true` to suppress rendering the exhaustion underlay.
+    pub canceled: bool
+}
+
+/// Cancellable saturation overlay render event, matching `HUDOverlayEvent.Saturation`.
+@derive(Copy, Eq)
+pub struct SaturationOverlayEvent {
+    /// Current saturation level.
+    pub saturation_level: f32
+    /// Right-edge X coordinate of the hunger bar in logical GUI pixels.
+    pub x: i32
+    /// Top-edge Y coordinate of the hunger bar in logical GUI pixels.
+    pub y: i32
+    /// Set to `true` to suppress rendering the saturation overlay.
+    pub canceled: bool
+}
+
+/// Cancellable hunger-restored overlay render event, matching `HUDOverlayEvent.HungerRestored`.
+@derive(Copy, Eq)
+pub struct HungerRestoredOverlayEvent {
+    /// Player's current hunger level (`0..=20`).
+    pub current_food_level: i32
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash.
+    pub item_hash: u64
+    /// Effective food properties of the held item.
+    pub food: FoodProperties
+    /// Right-edge X coordinate of the hunger bar in logical GUI pixels.
+    pub x: i32
+    /// Top-edge Y coordinate of the hunger bar in logical GUI pixels.
+    pub y: i32
+    /// Set to `true` to suppress rendering the hunger-restored overlay.
+    pub canceled: bool
+}
+
+/// Cancellable estimated-health overlay render event, matching `HUDOverlayEvent.HealthRestored`.
+@derive(Copy, Eq)
+pub struct HealthRestoredOverlayEvent {
+    /// Estimated health after eating, clamped to `max_health`.
+    pub modified_health: f32
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash.
+    pub item_hash: u64
+    /// Effective food properties of the held item.
+    pub food: FoodProperties
+    /// Left-edge X coordinate of the health bar in logical GUI pixels.
+    pub x: i32
+    /// Top-edge Y coordinate of the health bar in logical GUI pixels.
+    pub y: i32
+    /// Set to `true` to suppress rendering the estimated-health overlay.
+    pub canceled: bool
+}
+
+/// Cancellable pre-tooltip event, matching `TooltipOverlayEvent.Pre`.
+@derive(Copy, Eq)
+pub struct TooltipOverlayPreEvent {
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash.
+    pub item_hash: u64
+    /// Default `minecraft:food` values.
+    pub default_food: FoodProperties
+    /// Modified `minecraft:food` values.
+    pub modified_food: FoodProperties
+    /// Set to `true` to prevent reserving space and rendering the tooltip overlay.
+    pub canceled: bool
+}
+
+/// Cancellable tooltip render event, matching `TooltipOverlayEvent.Render`.
+@derive(Copy, Eq)
+pub struct TooltipOverlayRenderEvent {
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash.
+    pub item_hash: u64
+    /// Left-edge X coordinate of the tooltip component in logical GUI pixels.
+    pub x: i32
+    /// Top-edge Y coordinate of the tooltip component in logical GUI pixels.
+    pub y: i32
+    /// Default `minecraft:food` values.
+    pub default_food: FoodProperties
+    /// Modified `minecraft:food` values.
+    pub modified_food: FoodProperties
+    /// Set to `true` to keep reserved space while skipping rendering.
+    pub canceled: bool
+}

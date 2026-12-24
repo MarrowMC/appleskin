@@ -1,0 +1,457 @@
+namespace appleskin
+
+// Food component data model and exact Minecraft 26.4.1 `FoodData` / upstream
+// `FoodHelper` regeneration math.
+//
+// Zero hardcoded item tables: callers supply real `minecraft:food` and
+// `minecraft:consumable` component data (for both vanilla and modded items).
+
+/// Maximum vanilla hunger level (`FoodData.needsFood` checks `foodLevel < 20`).
+pub const MAX_FOOD_LEVEL: i32 = 20i32
+
+/// Minimum hunger level required for slow natural health regeneration.
+pub const MIN_REGEN_FOOD_LEVEL: i32 = 18i32
+
+/// Exhaustion threshold that drains 1.0 saturation (or 1 food level) in `FoodData.tick`.
+pub const MAX_EXHAUSTION: f32 = 4.0f32
+
+/// Hard cap applied by `FoodData.addExhaustion(float)` in Minecraft 26.4.1.
+pub const FOOD_DATA_EXHAUSTION_CAP: f32 = 40.0f32
+
+/// Exhaustion added per 1.0 HP of natural regeneration in `FoodData.tick`.
+pub const REGEN_EXHAUSTION_INCREMENT: f32 = 6.0f32
+
+/// Smallest positive normal IEEE-754 `f32` (`Float.MIN_NORMAL` = `0x0080_0000`).
+pub const F32_MIN_NORMAL_BITS: u32 = 0x0080_0000u32
+
+/// `Math.nextUp(4.0f)` in IEEE-754 `f32` (`0x4080_0001`, `4.000000476837158`).
+pub const MAX_EXHAUSTION_NEXT_UP_BITS: u32 = 0x4080_0001u32
+
+/// Maximum consume-effect entries stored inline inside `ConsumableFood`.
+pub const MAX_CONSUME_EFFECTS: u64 = 16u64
+
+/// Canonical `minecraft:regeneration` identifier.
+pub const EFFECT_REGENERATION_ID: str = "minecraft:regeneration"
+/// Canonical `minecraft:poison` identifier.
+pub const EFFECT_POISON_ID: str = "minecraft:poison"
+/// Canonical `minecraft:wither` identifier.
+pub const EFFECT_WITHER_ID: str = "minecraft:wither"
+/// Canonical `minecraft:hunger` identifier.
+pub const EFFECT_HUNGER_ID: str = "minecraft:hunger"
+
+/// Status effect category matching `net.minecraft.world.effect.MobEffectCategory`.
+@derive(Copy, Eq)
+pub enum EffectCategory {
+    /// Positive effect (`MobEffectCategory.BENEFICIAL`).
+    Beneficial
+    /// Negative effect (`MobEffectCategory.HARMFUL`).
+    Harmful
+    /// Neutral effect (`MobEffectCategory.NEUTRAL`).
+    Neutral
+}
+
+/// One `MobEffectInstance` entry extracted from `ApplyStatusEffectsConsumeEffect`.
+@derive(Copy, Eq)
+pub struct ConsumeStatusEffect {
+    /// Canonical `xxh64("ns:path", 0)` hash of the `MobEffect` registry key.
+    pub effect_hash: u64
+    /// Zero-based effect amplifier (`0` = level I).
+    pub amplifier: u32
+    /// Effect duration in ticks (`-1` for infinite; negative values add `0` regen HP).
+    pub duration_ticks: i32
+    /// Effect category (`Beneficial`, `Harmful`, or `Neutral`).
+    pub category: EffectCategory
+    /// Application probability in `[0.0, 1.0]` from `ApplyStatusEffectsConsumeEffect`.
+    pub probability: f32
+    /// Index of the owning `ApplyStatusEffectsConsumeEffect` inside `Consumable.onConsumeEffects`.
+    pub group_index: u8
+}
+
+/// Returns an empty `ConsumeStatusEffect`.
+@budget(max_heap_allocs: 0)
+pub fn consume_status_effect_empty() -> ConsumeStatusEffect {
+    ConsumeStatusEffect {
+        effect_hash: 0u64
+        amplifier: 0u32
+        duration_ticks: 0i32
+        category: EffectCategory.Neutral
+        probability: 1.0f32
+        group_index: 0u8
+    }
+}
+
+/// Mirror of Minecraft 26.4.1 `net.minecraft.world.food.FoodProperties` (`minecraft:food`).
+///
+/// Note: `saturation` is the total saturation points restored (not the legacy
+/// saturation modifier), matching `FoodData.eat(FoodProperties)`.
+@derive(Copy, Eq)
+pub struct FoodProperties {
+    /// Hunger points (half-shanks) restored when eaten.
+    pub nutrition: i32
+    /// Total saturation points restored when eaten.
+    pub saturation: f32
+    /// Whether the player can eat this item even at full hunger (`20`).
+    pub can_always_eat: bool
+}
+
+/// Returns an empty `FoodProperties` (`0` nutrition, `0.0` saturation, `false`).
+@budget(max_heap_allocs: 0)
+pub fn food_properties_empty() -> FoodProperties {
+    FoodProperties {
+        nutrition: 0i32
+        saturation: 0.0f32
+        can_always_eat: false
+    }
+}
+
+/// Combined `minecraft:food` and `minecraft:consumable` snapshot for one stack,
+/// matching upstream `ConsumableFood` with bounded inline storage (zero heap allocs).
+@derive(Copy, Eq)
+pub struct ConsumableFood {
+    /// `true` when the stack has both `DataComponents.FOOD` and `DataComponents.CONSUMABLE`.
+    pub has_food: bool
+    /// `true` when the stack has `DataComponents.CONSUMABLE`.
+    pub has_consumable: bool
+    /// Food nutrition, saturation, and `can_always_eat`.
+    pub food: FoodProperties
+    /// Consume duration in seconds (`Consumable.consumeSeconds`, default `1.6`).
+    pub consume_seconds: f32
+    /// `true` if any `ApplyStatusEffectsConsumeEffect` (even past `MAX_CONSUME_EFFECTS`) is harmful.
+    pub has_harmful_effect: bool
+    /// Number of valid entries in `effects` (`0..=MAX_CONSUME_EFFECTS`).
+    pub effect_count: u8
+    /// Inline status effects from `ApplyStatusEffectsConsumeEffect` entries.
+    pub effects: [ConsumeStatusEffect; 16]
+}
+
+/// Creates a `ConsumableFood` with no consume status effects.
+@budget(max_heap_allocs: 0)
+pub fn ConsumableFood.simple(food: FoodProperties) -> ConsumableFood {
+    ConsumableFood {
+        has_food: true
+        has_consumable: true
+        food
+        consume_seconds: 1.6f32
+        has_harmful_effect: false
+        effect_count: 0u8
+        effects: [consume_status_effect_empty(); 16]
+    }
+}
+
+/// Appends one `ConsumeStatusEffect` to `self`, updating `has_harmful_effect`
+/// even if the inline buffer is already full.
+@budget(max_heap_allocs: 0)
+pub fn ConsumableFood.push_effect(mut cf: ConsumableFood, eff: ConsumeStatusEffect) {
+    if eff.category == EffectCategory.Harmful {
+        cf.has_harmful_effect = true
+    }
+    let idx: u64 = cf.effect_count.to_u64()
+    if idx < MAX_CONSUME_EFFECTS {
+        cf.effects[idx] = eff
+        cf.effect_count += 1u8
+    }
+}
+
+/// Result of querying a food stack and applying any `FoodValuesEvent` modifier,
+/// matching upstream `FoodHelper.QueriedFoodResult`.
+@derive(Copy, Eq)
+pub struct QueriedFoodResult {
+    /// Canonical `xxh64("ns:path", 0)` item identifier hash.
+    pub item_hash: u64
+    /// Interned component metadata ID (`0` when default).
+    pub meta_id: u32
+    /// Unmodified `minecraft:food` component values.
+    pub default_food: FoodProperties
+    /// Modified `minecraft:food` values after any `FoodValuesEvent` override.
+    pub modified_food: FoodProperties
+    /// Full `ConsumableFood` snapshot (including `onConsumeEffects`).
+    pub consumable: ConsumableFood
+}
+
+/// Returns `true` when `cf` carries both `minecraft:food` and `minecraft:consumable`,
+/// matching upstream `FoodHelper.isFood`.
+@budget(max_heap_allocs: 0)
+pub fn is_food(cf: ConsumableFood) -> bool {
+    cf.has_food && cf.has_consumable
+}
+
+/// Returns `true` when a player can consume `food`, matching Minecraft 26.4.1
+/// `Player.canEat(food.canAlwaysEat())` (`invulnerable || canAlwaysEat || foodLevel < 20`).
+@budget(max_heap_allocs: 0)
+pub fn can_consume(food_level: i32, invulnerable: bool, food: FoodProperties) -> bool {
+    invulnerable || food.can_always_eat || food_level < MAX_FOOD_LEVEL
+}
+
+/// Returns `true` when a player can heal naturally, matching Minecraft 26.4.1
+/// `LivingEntity.canHealNaturally()` (`health > 0.0 && health < maxHealth`).
+@budget(max_heap_allocs: 0)
+pub fn can_heal_naturally(health: f32, max_health: f32) -> bool {
+    std.f32.is_finite(health)
+        && std.f32.is_finite(max_health)
+        && health > 0.0f32
+        && health < max_health
+}
+
+/// Returns `true` when any `ApplyStatusEffectsConsumeEffect` on `cf` has
+/// `EffectCategory.Harmful`, matching upstream `FoodHelper.isRotten`.
+@budget(max_heap_allocs: 0)
+pub fn is_rotten(cf: ConsumableFood) -> bool {
+    if cf.has_harmful_effect {
+        return true
+    }
+    let n: u64 = if cf.effect_count.to_u64() < MAX_CONSUME_EFFECTS {
+        cf.effect_count.to_u64()
+    } else {
+        MAX_CONSUME_EFFECTS
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if cf.effects[i].category == EffectCategory.Harmful {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the canonical `xxh64` hash of `minecraft:regeneration`.
+@budget(max_heap_allocs: 0)
+pub fn effect_regeneration_hash() -> u64 {
+    prim.id_hash_full(EFFECT_REGENERATION_ID)
+}
+
+/// Returns the canonical `xxh64` hash of `minecraft:poison`.
+@budget(max_heap_allocs: 0)
+pub fn effect_poison_hash() -> u64 {
+    prim.id_hash_full(EFFECT_POISON_ID)
+}
+
+/// Returns the canonical `xxh64` hash of `minecraft:wither`.
+@budget(max_heap_allocs: 0)
+pub fn effect_wither_hash() -> u64 {
+    prim.id_hash_full(EFFECT_WITHER_ID)
+}
+
+/// Returns the canonical `xxh64` hash of `minecraft:hunger`.
+@budget(max_heap_allocs: 0)
+pub fn effect_hunger_hash() -> u64 {
+    prim.id_hash_full(EFFECT_HUNGER_ID)
+}
+
+/// Returns `true` if `effects` contains an active effect matching `target_hash`.
+@budget(max_heap_allocs: 0)
+pub fn has_active_effect(effects: [marrow.ActiveEffect], target_hash: u64) -> bool {
+    let i: u64 = 0u64
+    while i < effects.len() {
+        if effects[i].effect_hash == target_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Estimates total health restored by eating `food` (with `consumable` effects),
+/// matching upstream `FoodHelper.getEstimatedHealthIncrement(Player, ConsumableFood)`
+/// and Minecraft 26.4.1 `FoodData.tick`.
+@budget(max_heap_allocs: 0)
+pub fn estimate_health_increment(
+    health: f32,
+    max_health: f32,
+    cur_food_level: i32,
+    cur_saturation: f32,
+    cur_exhaustion: f32,
+    natural_regeneration: bool,
+    food: FoodProperties,
+    consumable: ConsumableFood,
+) -> f32 {
+    if !can_heal_naturally(health, max_health) {
+        return 0.0f32
+    }
+    let food_sum: i64 = cur_food_level.to_i64() + food.nutrition.to_i64()
+    let new_food: i32 = if food_sum <= 0i64 {
+        0i32
+    } else if food_sum >= MAX_FOOD_LEVEL.to_i64() {
+        MAX_FOOD_LEVEL
+    } else {
+        food_sum.to_i32()
+    }
+
+    let health_inc: f32 = 0.0f32
+    if new_food >= MIN_REGEN_FOOD_LEVEL
+        && natural_regeneration
+        && std.f32.is_finite(cur_saturation)
+        && std.f32.is_finite(food.saturation)
+        && std.f32.is_finite(cur_exhaustion)
+    {
+        let raw_sat: f32 = cur_saturation + food.saturation
+        let cap_sat: f32 = new_food.to_f32()
+        let new_sat: f32 = if raw_sat <= 0.0f32 {
+            0.0f32
+        } else if raw_sat >= cap_sat {
+            cap_sat
+        } else {
+            raw_sat
+        }
+        health_inc = estimate_natural_regen_health(new_food, new_sat, cur_exhaustion)
+    }
+
+    health_inc + estimate_regen_effect_health(consumable)
+}
+
+/// Estimates health restored by `minecraft:regeneration` entries inside
+/// `consumable.effects`, matching upstream `FoodHelper`: takes at most the first
+/// `REGENERATION` entry per `ApplyStatusEffectsConsumeEffect` group and adds
+/// `floor(duration / max(50 >> amplifier, 1))`.
+@budget(max_heap_allocs: 0)
+pub fn estimate_regen_effect_health(consumable: ConsumableFood) -> f32 {
+    let n: u64 = if consumable.effect_count.to_u64() < MAX_CONSUME_EFFECTS {
+        consumable.effect_count.to_u64()
+    } else {
+        MAX_CONSUME_EFFECTS
+    }
+    if n == 0u64 {
+        return 0.0f32
+    }
+    let regen_hash: u64 = effect_regeneration_hash()
+    let total: f32 = 0.0f32
+    // Track seen group indices via a 256-bit mask (group_index is u8).
+    let seen: [u64; 4] = [0u64; 4]
+    let i: u64 = 0u64
+    while i < n {
+        let eff: ConsumeStatusEffect = consumable.effects[i]
+        if eff.effect_hash == regen_hash {
+            let g: u64 = eff.group_index.to_u64()
+            let word: u64 = g >> 6u64
+            let bit: u64 = 1u64 << (g & 63u64)
+            if (seen[word] & bit) == 0u64 {
+                seen[word] = seen[word] | bit
+                if eff.duration_ticks > 0i32 {
+                    let period: i32 = if eff.amplifier >= 6u32 {
+                        1i32
+                    } else {
+                        let shifted: i32 = (50u32 >> eff.amplifier).to_i32()
+                        if shifted < 1i32 { 1i32 } else { shifted }
+                    }
+                    let ticks_healed: i32 = eff.duration_ticks / period
+                    total += ticks_healed.to_f32()
+                }
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+/// Estimates natural-regeneration health restored from `(food_level, saturation_level, exhaustion_level)`,
+/// matching upstream `FoodHelper.getEstimatedHealthIncrement(int, float, float)` and
+/// Minecraft 26.4.1 `FoodData.tick`, with strict guards against `NaN`, `Inf`,
+/// subnormal saturation, negative exhaustion, and integer overflow.
+@budget(max_heap_allocs: 0)
+pub fn estimate_natural_regen_health(
+    food_level_in: i32,
+    saturation_in: f32,
+    exhaustion_in: f32,
+) -> f32 {
+    if !std.f32.is_finite(exhaustion_in) || !std.f32.is_finite(saturation_in) {
+        return 0.0f32
+    }
+    let food_level: i32 = if food_level_in > MAX_FOOD_LEVEL {
+        MAX_FOOD_LEVEL
+    } else {
+        food_level_in
+    }
+    if food_level < MIN_REGEN_FOOD_LEVEL {
+        return 0.0f32
+    }
+    let saturation: f32 = if saturation_in <= 0.0f32 {
+        0.0f32
+    } else if saturation_in > 20.0f32 {
+        20.0f32
+    } else {
+        saturation_in
+    }
+    // Clamp absurd exhaustion so the drain loop stays strictly bounded (vanilla caps at 40.0).
+    let exhaustion: f32 = if exhaustion_in < 0.0f32 {
+        0.0f32
+    } else if exhaustion_in > 1000.0f32 {
+        return 0.0f32
+    } else {
+        exhaustion_in
+    }
+
+    let min_normal: f32 = std.f32.from_bits(F32_MIN_NORMAL_BITS)
+    let max_exh_next_up: f32 = std.f32.from_bits(MAX_EXHAUSTION_NEXT_UP_BITS)
+    let health: f32 = 0.0f32
+    let outer_guard: u32 = 0u32
+
+    while food_level >= MIN_REGEN_FOOD_LEVEL && outer_guard < 128u32 {
+        outer_guard += 1u32
+        let drain_guard: u32 = 0u32
+        while exhaustion > MAX_EXHAUSTION && drain_guard < 300u32 {
+            drain_guard += 1u32
+            exhaustion -= MAX_EXHAUSTION
+            if saturation > 0.0f32 {
+                let next_sat: f32 = saturation - 1.0f32
+                saturation = if next_sat > 0.0f32 { next_sat } else { 0.0f32 }
+            } else {
+                food_level -= 1i32
+            }
+        }
+        if food_level >= MAX_FOOD_LEVEL && saturation > min_normal {
+            let limited_sat: f32 = if saturation < REGEN_EXHAUSTION_INCREMENT {
+                saturation
+            } else {
+                REGEN_EXHAUSTION_INCREMENT
+            }
+            let until_above: f32 = max_exh_next_up - exhaustion
+            // Compute iteration count in f64 to avoid i32 overflow when limited_sat is tiny
+            // (for example 1e-30). If the count exceeds i32.MAX, advance directly across the
+            // remaining exhaustion threshold in one mathematically equivalent step.
+            let ratio: f64 = until_above.to_f64() / limited_sat.to_f64()
+            if !std.f64.is_finite(ratio) || ratio >= 2147483647.0f64 {
+                let step_exh: f32 = if until_above > 0.0f32 { until_above } else { limited_sat }
+                health += step_exh / REGEN_EXHAUSTION_INCREMENT
+                exhaustion = max_exh_next_up
+            } else {
+                let ceiled: f64 = std.f64.ceil(ratio)
+                let iters: f32 = if ceiled < 1.0f64 { 1.0f32 } else { ceiled.to_f32() }
+                health += (limited_sat / REGEN_EXHAUSTION_INCREMENT) * iters
+                let next_exh: f32 = exhaustion + limited_sat * iters
+                // Guarantee forward progress even under f32 rounding on very small limited_sat.
+                exhaustion = if next_exh > MAX_EXHAUSTION { next_exh } else { max_exh_next_up }
+            }
+        } else if food_level >= MIN_REGEN_FOOD_LEVEL {
+            health += 1.0f32
+            exhaustion += REGEN_EXHAUSTION_INCREMENT
+        }
+    }
+
+    if std.f32.is_finite(health) && health > 0.0f32 { health } else { 0.0f32 }
+}
+
+/// Selects the active held food between main hand and off-hand, matching upstream
+/// `HUDOverlayHandler.HeldFoodCache.query`: main hand takes priority when consumable;
+/// otherwise falls back to off-hand only when `allow_offhand` is `true`.
+@budget(max_heap_allocs: 0)
+pub fn select_held_food(
+    main_hand: Option<QueriedFoodResult>,
+    off_hand: Option<QueriedFoodResult>,
+    food_level: i32,
+    invulnerable: bool,
+    allow_offhand: bool,
+) -> Option<QueriedFoodResult> {
+    if main_hand is .Some(mh) {
+        if is_food(mh.consumable) && can_consume(food_level, invulnerable, mh.modified_food) {
+            return .Some(mh)
+        }
+    }
+    if allow_offhand {
+        if off_hand is .Some(oh) {
+            if is_food(oh.consumable) && can_consume(food_level, invulnerable, oh.modified_food) {
+                return .Some(oh)
+            }
+        }
+    }
+    .None
+}

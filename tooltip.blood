@@ -1,0 +1,420 @@
+namespace appleskin
+
+// Food-value tooltip component layout and rendering matching upstream
+// `TooltipOverlayHandler` and `TooltipOverlayHandler.FoodOverlay`.
+
+/// Fixed height of the AppleSkin tooltip component in logical GUI pixels (`9 + 1 + 7 + 3 = 20`).
+pub const TOOLTIP_OVERLAY_HEIGHT: i32 = 20i32
+
+/// Vertical offset from the hunger-shank row to the saturation-icon row (`9 + 1 = 10`).
+pub const TOOLTIP_SATURATION_ROW_Y: i32 = 10i32
+
+/// Maximum individual icons rendered per row before collapsing to `1` icon + `"xN"`.
+pub const TOOLTIP_MAX_ICONS_PER_ROW: i32 = 10i32
+
+/// Text scale applied to `"xN"` overflow labels (upstream `0.75f`).
+pub const TOOLTIP_OVERFLOW_TEXT_SCALE: f32 = 0.75f32
+
+/// Canonical `0xRRGGBBAA` color of `"xN"` overflow labels (upstream `0xFFAAAAAA` ARGB).
+pub const TOOLTIP_OVERFLOW_TEXT_RGBA: u32 = 0xAAAAAAFFu32
+
+/// Maximum `SpriteQuad`s emitted for one tooltip overlay (10 shanks * 4 layers + 10 sat icons = 50).
+pub const TOOLTIP_MAX_QUADS: u64 = 50u64
+
+/// Hunger-shank outline tint selector matching upstream `TooltipOverlayHandler.FoodOutline`.
+@derive(Copy, Eq)
+pub enum FoodOutline {
+    /// Modified nutrition is negative (white outline).
+    Negative
+    /// Modified nutrition exceeds default at this shank (dark green outline).
+    Extra
+    /// Unmodified or full shank (no extra outline sprite drawn).
+    Normal
+    /// Modified nutrition stops on the half-shank of this slot (brown outline).
+    Partial
+    /// Modified nutrition removed this default shank (translucent dark red outline).
+    Missing
+}
+
+/// Selects the `FoodOutline` for shank starting at half-shank index `i` (`0, 2, 4, ...`).
+@budget(max_heap_allocs: 0)
+pub fn FoodOutline.of(modified_hunger: i32, default_hunger: i32, i: i32) -> FoodOutline {
+    if modified_hunger < 0i32 {
+        .Negative
+    } else if modified_hunger > default_hunger && default_hunger <= i {
+        .Extra
+    } else if modified_hunger > i + 1i32 || default_hunger == modified_hunger {
+        .Normal
+    } else if modified_hunger == i + 1i32 {
+        .Partial
+    } else {
+        .Missing
+    }
+}
+
+/// Returns the canonical Marrow `0xRRGGBBAA` tint for `self`.
+@budget(max_heap_allocs: 0)
+pub fn FoodOutline.rgba(o: FoodOutline) -> u32 {
+    match o {
+        .Negative => rgba_from_f32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        .Extra => rgba_from_f32(0.06f32, 0.32f32, 0.02f32, 1.0f32),
+        .Normal => rgba_from_f32(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        .Partial => rgba_from_f32(0.53f32, 0.21f32, 0.08f32, 1.0f32),
+        .Missing => rgba_from_f32(0.62f32, 0.0f32, 0.0f32, 0.5f32),
+    }
+}
+
+/// Returns the Minecraft `0xAARRGGBB` tint for `self`, matching upstream `FoodOutline.argb()`.
+@budget(max_heap_allocs: 0)
+pub fn FoodOutline.argb(o: FoodOutline) -> u32 {
+    match o {
+        .Negative => argb_from_f32(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+        .Extra => argb_from_f32(0.06f32, 0.32f32, 0.02f32, 1.0f32),
+        .Normal => argb_from_f32(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+        .Partial => argb_from_f32(0.53f32, 0.21f32, 0.08f32, 1.0f32),
+        .Missing => argb_from_f32(0.62f32, 0.0f32, 0.0f32, 0.5f32),
+    }
+}
+
+/// Computed `FoodOverlay` layout matching upstream `TooltipOverlayHandler.FoodOverlay`.
+pub struct TooltipLayout {
+    /// Default `minecraft:food` values.
+    pub default_food: FoodProperties
+    /// Modified `minecraft:food` values.
+    pub modified_food: FoodProperties
+    /// Whether the food applies any harmful consume status effect.
+    pub is_rotten: bool
+    /// `max(default_food.nutrition, modified_food.nutrition)`.
+    pub biggest_hunger: i32
+    /// `max(default_food.saturation, modified_food.saturation)`.
+    pub biggest_saturation: f32
+    /// Number of 9x9 hunger icons to draw (`0..=10`, or `1` when collapsed to `xN`).
+    pub hunger_bars: i32
+    /// Optional `"xN"` label when `ceil(|biggest_hunger| / 2) > 10` (empty when absent).
+    pub hunger_bars_text: str
+    /// Number of 7x7 saturation icons to draw (`1..=10`).
+    pub saturation_bars: i32
+    /// Optional `"xN"` label when `ceil(|biggest_saturation| / 2)` is `0` or `> 10` (empty when absent).
+    pub saturation_bars_text: str
+}
+
+/// One scaled `"xN"` overflow label positioned in logical GUI pixels.
+pub struct TooltipTextCmd {
+    /// Label text (for example `"x12"` or `"x0"`).
+    pub text: str
+    /// Unscaled anchor X in logical GUI pixels (before `scale(0.75)` + `offset_x`).
+    pub anchor_x: i32
+    /// Unscaled anchor Y in logical GUI pixels (before `scale(0.75)` + `offset_y`).
+    pub anchor_y: i32
+    /// Scaled-space X offset (upstream `2`).
+    pub offset_x: i32
+    /// Scaled-space Y offset (upstream `2` for hunger, `1` for saturation).
+    pub offset_y: i32
+    /// Text scale factor (`0.75`).
+    pub scale: f32
+    /// Canonical `0xRRGGBBAA` text color (`0xAAAAAAFF`).
+    pub rgba: u32
+}
+
+/// Returns `true` when the food-value tooltip component should be attached,
+/// matching upstream `TooltipOverlayHandler.shouldShowTooltip`.
+@budget(max_heap_allocs: 0)
+pub fn should_show_tooltip(
+    cfg: Config,
+    is_empty: bool,
+    is_food_stack: bool,
+    is_creative_flag: bool,
+    hide_tooltip: bool,
+    shift_down: bool,
+) -> bool {
+    if is_empty {
+        return false
+    }
+    if !is_creative_flag && hide_tooltip {
+        return false
+    }
+    let enabled: bool = (cfg.show_food_values_in_tooltip && shift_down) || cfg.show_food_values_in_tooltip_always
+    if !enabled {
+        return false
+    }
+    is_food_stack
+}
+
+priv fn format_times_label(signed_count: i64) -> str {
+    let s: str = "x"
+    std.text.push_i64(mut s, signed_count)
+    s
+}
+
+/// Computes a `TooltipLayout` for `(default_food, modified_food, rotten)`,
+/// matching upstream `FoodOverlay`'s constructor with overflow and `NaN` guards.
+pub fn compute_tooltip_layout(
+    default_food: FoodProperties,
+    modified_food: FoodProperties,
+    rotten: bool,
+) -> TooltipLayout {
+    let biggest_hunger: i32 = if default_food.nutrition >= modified_food.nutrition {
+        default_food.nutrition
+    } else {
+        modified_food.nutrition
+    }
+    let def_sat: f32 = if std.f32.is_finite(default_food.saturation) { default_food.saturation } else { 0.0f32 }
+    let mod_sat: f32 = if std.f32.is_finite(modified_food.saturation) { modified_food.saturation } else { 0.0f32 }
+    let biggest_sat: f32 = if def_sat >= mod_sat { def_sat } else { mod_sat }
+
+    let abs_h: i64 = if biggest_hunger < 0i32 { -(biggest_hunger.to_i64()) } else { biggest_hunger.to_i64() }
+    let raw_h_bars: i64 = (abs_h + 1i64) / 2i64
+    let hunger_bars: i32 = 0i32
+    let hunger_text: str = ""
+    if raw_h_bars > TOOLTIP_MAX_ICONS_PER_ROW.to_i64() {
+        let signed_h: i64 = if biggest_hunger < 0i32 { -raw_h_bars } else { raw_h_bars }
+        hunger_text = format_times_label(signed_h)
+        hunger_bars = 1i32
+    } else {
+        hunger_bars = raw_h_bars.to_i32()
+    }
+
+    let abs_s: f64 = if biggest_sat < 0.0f32 { (-biggest_sat).to_f64() } else { biggest_sat.to_f64() }
+    let clamped_s: f64 = if abs_s > 4_000_000_000.0f64 { 4_000_000_000.0f64 } else { abs_s }
+    let raw_s_bars: i64 = std.f64.ceil(clamped_s / 2.0f64).to_i64()
+    let sat_bars: i32 = 1i32
+    let sat_text: str = ""
+    if raw_s_bars > TOOLTIP_MAX_ICONS_PER_ROW.to_i64() || raw_s_bars == 0i64 {
+        let signed_s: i64 = if biggest_sat < 0.0f32 { -raw_s_bars } else { raw_s_bars }
+        sat_text = format_times_label(signed_s)
+        sat_bars = 1i32
+    } else {
+        sat_bars = raw_s_bars.to_i32()
+    }
+
+    TooltipLayout {
+        default_food: FoodProperties {
+            nutrition: default_food.nutrition
+            saturation: def_sat
+            can_always_eat: default_food.can_always_eat
+        }
+        modified_food: FoodProperties {
+            nutrition: modified_food.nutrition
+            saturation: mod_sat
+            can_always_eat: modified_food.can_always_eat
+        }
+        is_rotten: rotten
+        biggest_hunger
+        biggest_saturation: biggest_sat
+        hunger_bars
+        hunger_bars_text: hunger_text
+        saturation_bars: sat_bars
+        saturation_bars_text: sat_text
+    }
+}
+
+/// Returns `true` when `layout` should be appended to the tooltip (`hunger_bars > 0`).
+@budget(max_heap_allocs: 0)
+pub fn TooltipLayout.should_render(lay: TooltipLayout) -> bool {
+    lay.hunger_bars > 0i32
+}
+
+/// Returns the tooltip component height in logical GUI pixels (`20`).
+@budget(max_heap_allocs: 0)
+pub fn TooltipLayout.height(lay: TooltipLayout) -> i32 {
+    let _ = lay.hunger_bars
+    TOOLTIP_OVERLAY_HEIGHT
+}
+
+/// Returns the tooltip component width in logical GUI pixels given the measured
+/// pixel widths of `hunger_bars_text` and `saturation_bars_text` (at `1.0x` font scale,
+/// matching upstream `FoodOverlay.getWidth`).
+@budget(max_heap_allocs: 0)
+pub fn TooltipLayout.width(lay: TooltipLayout, hunger_text_w: i32, sat_text_w: i32) -> i32 {
+    let hw: i32 = lay.hunger_bars * HUD_ICON_SIZE
+        + (if lay.hunger_bars_text.len() > 0u64 && hunger_text_w > 0i32 { hunger_text_w } else { 0i32 })
+    let sw: i32 = lay.saturation_bars * TOOLTIP_SAT_ICON_SIZE
+        + (if lay.saturation_bars_text.len() > 0u64 && sat_text_w > 0i32 { sat_text_w } else { 0i32 })
+    if hw >= sw { hw } else { sw }
+}
+
+/// Returns the `icons.png` U-coordinate (`0`, `7`, `14`, `21`, or `28`) for a single
+/// 7x7 tooltip saturation icon with `effective_bar = (|mod_sat| - i) / 2.0`.
+@budget(max_heap_allocs: 0)
+pub fn tooltip_saturation_icon_u(effective_bar: f32) -> i32 {
+    if effective_bar >= 1.0f32 {
+        21i32
+    } else if effective_bar > 0.5f32 {
+        14i32
+    } else if effective_bar > 0.25f32 {
+        7i32
+    } else if effective_bar > 0.0f32 {
+        0i32
+    } else {
+        28i32
+    }
+}
+
+/// Plans all `SpriteQuad`s for `layout` anchored at `(origin_x, origin_y)` into `out`
+/// (up to `TOOLTIP_MAX_QUADS` = 50), rendering both rows right-to-left to match
+/// upstream `TooltipOverlayHandler.onRenderTooltip`.
+@budget(max_heap_allocs: 0)
+pub fn plan_tooltip_quads(
+    layout: TooltipLayout,
+    origin_x: i32,
+    origin_y: i32,
+    mut out: [SpriteQuad],
+) -> u64 {
+    if layout.hunger_bars <= 0i32 {
+        return 0u64
+    }
+    let def_h: i32 = layout.default_food.nutrition
+    let mod_h: i32 = layout.modified_food.nutrition
+    let empty_key: u64 = food_sprite_key(false, FoodType.Empty)
+    let outline_key: u64 = hunger_outline_key()
+    let half_key: u64 = food_sprite_key(layout.is_rotten, FoodType.Half)
+    let full_key: u64 = food_sprite_key(layout.is_rotten, FoodType.Full)
+    let opaque: u32 = 0xFFFF_FFFFu32
+    let faint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, 0.25f32)
+    let faded_sat: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+
+    let written: u64 = 0u64
+    let h_bars: i32 = if layout.hunger_bars > TOOLTIP_MAX_ICONS_PER_ROW { TOOLTIP_MAX_ICONS_PER_ROW } else { layout.hunger_bars }
+    let x: i32 = origin_x + (h_bars - 1i32) * HUD_ICON_SIZE
+    let y: i32 = origin_y
+
+    let i: i32 = 0i32
+    while i < h_bars * 2i32 {
+        if written < out.len() {
+            out[written] = SpriteQuad {
+                sprite_key: empty_key
+                src_x: 0i32, src_y: 0i32, src_w: 9i32, src_h: 9i32
+                dst_x: x, dst_y: y, dst_w: 9i32, dst_h: 9i32
+                tint_rgba: opaque
+            }
+            written += 1u64
+        }
+        let outline: FoodOutline = FoodOutline.of(mod_h, def_h, i)
+        if outline != FoodOutline.Normal && written < out.len() {
+            out[written] = SpriteQuad {
+                sprite_key: outline_key
+                src_x: 0i32, src_y: 0i32, src_w: 9i32, src_h: 9i32
+                dst_x: x, dst_y: y, dst_w: 9i32, dst_h: 9i32
+                tint_rgba: outline.rgba()
+            }
+            written += 1u64
+        }
+        if written < out.len() {
+            let def_half: bool = def_h.to_i64() - 1i64 == i.to_i64()
+            out[written] = SpriteQuad {
+                sprite_key: if def_half { half_key } else { full_key }
+                src_x: 0i32, src_y: 0i32, src_w: 9i32, src_h: 9i32
+                dst_x: x, dst_y: y, dst_w: 9i32, dst_h: 9i32
+                tint_rgba: faint
+            }
+            written += 1u64
+        }
+        if mod_h > i && written < out.len() {
+            let mod_half: bool = mod_h.to_i64() - 1i64 == i.to_i64()
+            out[written] = SpriteQuad {
+                sprite_key: if mod_half { half_key } else { full_key }
+                src_x: 0i32, src_y: 0i32, src_w: 9i32, src_h: 9i32
+                dst_x: x, dst_y: y, dst_w: 9i32, dst_h: 9i32
+                tint_rgba: opaque
+            }
+            written += 1u64
+        }
+        x -= HUD_ICON_SIZE
+        i += 2i32
+    }
+
+    let mod_sat: f32 = layout.modified_food.saturation
+    let abs_sat: f32 = if mod_sat < 0.0f32 { -mod_sat } else { mod_sat }
+    let sat_v: i32 = if mod_sat >= 0.0f32 { TOOLTIP_SAT_POS_V } else { TOOLTIP_SAT_NEG_V }
+    let s_bars: i32 = if layout.saturation_bars > TOOLTIP_MAX_ICONS_PER_ROW {
+        TOOLTIP_MAX_ICONS_PER_ROW
+    } else if layout.saturation_bars < 0i32 {
+        0i32
+    } else {
+        layout.saturation_bars
+    }
+    let icons_key: u64 = mod_icons_key()
+    let sx: i32 = origin_x + (s_bars - 1i32) * TOOLTIP_SAT_ICON_SIZE
+    let sy: i32 = origin_y + TOOLTIP_SATURATION_ROW_Y
+
+    let si: i32 = 0i32
+    while si < s_bars * 2i32 {
+        if written < out.len() {
+            let si_f: f32 = si.to_f32()
+            let eff: f32 = (abs_sat - si_f) / 2.0f32
+            let tint: u32 = if abs_sat <= si_f { faded_sat } else { opaque }
+            out[written] = SpriteQuad {
+                sprite_key: icons_key
+                src_x: tooltip_saturation_icon_u(eff)
+                src_y: sat_v
+                src_w: TOOLTIP_SAT_ICON_SIZE
+                src_h: TOOLTIP_SAT_ICON_SIZE
+                dst_x: sx
+                dst_y: sy
+                dst_w: TOOLTIP_SAT_ICON_SIZE
+                dst_h: TOOLTIP_SAT_ICON_SIZE
+                tint_rgba: tint
+            }
+            written += 1u64
+        }
+        sx -= TOOLTIP_SAT_ICON_SIZE
+        si += 2i32
+    }
+
+    written
+}
+
+/// Returns the optional `"xN"` overflow text commands for `layout` at `(origin_x, origin_y)`.
+/// Matches upstream's post-loop `x += 18` (from `origin_x - 9` -> `origin_x + 9`) for hunger
+/// and `x += 14` (from `origin_x - 7` -> `origin_x + 7`) for saturation.
+pub fn plan_tooltip_texts(layout: TooltipLayout, origin_x: i32, origin_y: i32) -> Vec<TooltipTextCmd> {
+    let out: Vec<TooltipTextCmd> = Vec.with_capacity<TooltipTextCmd>(2u64)
+    if layout.hunger_bars_text.len() > 0u64 {
+        out.push(TooltipTextCmd {
+            text: layout.hunger_bars_text.clone()
+            anchor_x: origin_x + HUD_ICON_SIZE
+            anchor_y: origin_y
+            offset_x: 2i32
+            offset_y: 2i32
+            scale: TOOLTIP_OVERFLOW_TEXT_SCALE
+            rgba: TOOLTIP_OVERFLOW_TEXT_RGBA
+        })
+    }
+    if layout.saturation_bars_text.len() > 0u64 {
+        out.push(TooltipTextCmd {
+            text: layout.saturation_bars_text.clone()
+            anchor_x: origin_x + TOOLTIP_SAT_ICON_SIZE
+            anchor_y: origin_y + TOOLTIP_SATURATION_ROW_Y
+            offset_x: 2i32
+            offset_y: 1i32
+            scale: TOOLTIP_OVERFLOW_TEXT_SCALE
+            rgba: TOOLTIP_OVERFLOW_TEXT_RGBA
+        })
+    }
+    out
+}
+
+/// Renders `layout` at `(origin_x, origin_y)` through `marrow.Ui`.
+pub fn render_tooltip_overlay(layout: TooltipLayout, origin_x: i32, origin_y: i32) -> u32 needs { marrow.Ui } {
+    let quads: [SpriteQuad; 50] = [sprite_quad_empty(); 50]
+    let n: u64 = plan_tooltip_quads(layout, origin_x, origin_y, mut quads)
+    let drawn: u32 = if n > 0u64 { emit_sprite_quads(quads[0u64..n]) } else { 0u32 }
+    let texts: Vec<TooltipTextCmd> = plan_tooltip_texts(layout, origin_x, origin_y)
+    let ti: u64 = 0u64
+    while ti < texts.len() {
+        let tx: f32 = texts[ti].anchor_x.to_f32() + texts[ti].offset_x.to_f32() * texts[ti].scale
+        let ty: f32 = texts[ti].anchor_y.to_f32() + texts[ti].offset_y.to_f32() * texts[ti].scale
+        marrow.Ui.glyph_run(
+            "",
+            texts[ti].text,
+            tx,
+            ty,
+            0u8,
+            texts[ti].scale,
+            texts[ti].rgba,
+            marrow.GLYPH_FLAG_SHADOW | marrow.GLYPH_FLAG_NO_NODE,
+        )
+        ti += 1u64
+    }
+    drawn
+}

@@ -1,0 +1,158 @@
+namespace appleskin
+
+// Canonical texture and GUI sprite identifiers matching upstream `TextureHelper`.
+//
+// Zero Mojang pixels are bundled in this repository. Vanilla hunger and heart
+// icons are referenced strictly by their `minecraft` namespace paths so Marrow
+// resolves them from the player's own Minecraft installation and resource packs.
+
+/// AppleSkin's 256x256 HUD and tooltip icon sheet (`assets/appleskin/textures/icons.png`).
+pub const MOD_ICONS_PATH: str = "appleskin:textures/icons.png"
+
+/// AppleSkin's 256x256 icon sheet VFS path form.
+pub const MOD_ICONS_VFS_PATH: str = "assets/appleskin/textures/icons.png"
+
+/// AppleSkin's 9x9 tooltip hunger outline sprite identifier.
+pub const HUNGER_OUTLINE_SPRITE_ID: str = "appleskin:tooltip_hunger_outline"
+
+/// AppleSkin's 9x9 tooltip hunger outline sprite texture path.
+pub const HUNGER_OUTLINE_PATH: str = "appleskin:textures/gui/sprites/tooltip_hunger_outline.png"
+
+/// Width and height of `appleskin:textures/icons.png` in texels.
+pub const MOD_ICONS_ATLAS_SIZE: i32 = 256i32
+
+/// Standard HUD hunger shank and heart icon size in logical GUI pixels.
+pub const HUD_ICON_SIZE: i32 = 9i32
+
+/// Standard tooltip saturation icon size in logical GUI pixels.
+pub const TOOLTIP_SAT_ICON_SIZE: i32 = 7i32
+
+/// Width of the full exhaustion underlay strip in `icons.png` (`81x9` at `v = 18`).
+pub const EXHAUSTION_BAR_WIDTH: i32 = 81i32
+
+/// Height of the exhaustion underlay strip in `icons.png`.
+pub const EXHAUSTION_BAR_HEIGHT: i32 = 9i32
+
+/// V-coordinate of the golden HUD saturation outline row in `icons.png`.
+pub const SATURATION_HUD_V: i32 = 0i32
+
+/// V-coordinate of the exhaustion underlay strip in `icons.png`.
+pub const EXHAUSTION_HUD_V: i32 = 18i32
+
+/// V-coordinate of the positive (gold) tooltip saturation icon row in `icons.png`.
+pub const TOOLTIP_SAT_POS_V: i32 = 27i32
+
+/// V-coordinate of the negative (red) tooltip saturation icon row in `icons.png`.
+pub const TOOLTIP_SAT_NEG_V: i32 = 34i32
+
+/// Vanilla GUI sprite texture path for an empty hunger-effect food icon.
+pub const FOOD_EMPTY_HUNGER_PATH: str = "minecraft:textures/gui/sprites/hud/food_empty_hunger.png"
+/// Vanilla GUI sprite texture path for a half hunger-effect food icon.
+pub const FOOD_HALF_HUNGER_PATH: str = "minecraft:textures/gui/sprites/hud/food_half_hunger.png"
+/// Vanilla GUI sprite texture path for a full hunger-effect food icon.
+pub const FOOD_FULL_HUNGER_PATH: str = "minecraft:textures/gui/sprites/hud/food_full_hunger.png"
+/// Vanilla GUI sprite texture path for an empty normal food icon.
+pub const FOOD_EMPTY_PATH: str = "minecraft:textures/gui/sprites/hud/food_empty.png"
+/// Vanilla GUI sprite texture path for a half normal food icon.
+pub const FOOD_HALF_PATH: str = "minecraft:textures/gui/sprites/hud/food_half.png"
+/// Vanilla GUI sprite texture path for a full normal food icon.
+pub const FOOD_FULL_PATH: str = "minecraft:textures/gui/sprites/hud/food_full.png"
+
+/// Vanilla GUI sprite texture path for a normal heart container.
+pub const HEART_CONTAINER_PATH: str = "minecraft:textures/gui/sprites/hud/heart/container.png"
+/// Vanilla GUI sprite texture path for a hardcore heart container.
+pub const HEART_HARDCORE_CONTAINER_PATH: str = "minecraft:textures/gui/sprites/hud/heart/container_hardcore.png"
+/// Vanilla GUI sprite texture path for a full normal heart.
+pub const HEART_FULL_PATH: str = "minecraft:textures/gui/sprites/hud/heart/full.png"
+/// Vanilla GUI sprite texture path for a full hardcore heart.
+pub const HEART_HARDCORE_FULL_PATH: str = "minecraft:textures/gui/sprites/hud/heart/hardcore_full.png"
+/// Vanilla GUI sprite texture path for a half normal heart.
+pub const HEART_HALF_PATH: str = "minecraft:textures/gui/sprites/hud/heart/half.png"
+/// Vanilla GUI sprite texture path for a half hardcore heart.
+pub const HEART_HARDCORE_HALF_PATH: str = "minecraft:textures/gui/sprites/hud/heart/hardcore_half.png"
+
+/// Hunger shank fill variant matching upstream `TextureHelper.FoodType`.
+@derive(Copy, Eq)
+pub enum FoodType {
+    /// Empty background shank.
+    Empty
+    /// Half-filled shank.
+    Half
+    /// Full shank.
+    Full
+}
+
+/// Heart sprite variant matching upstream `TextureHelper.HeartType`.
+@derive(Copy, Eq)
+pub enum HeartType {
+    /// Empty heart container.
+    Container
+    /// Full heart.
+    Full
+    /// Half heart.
+    Half
+}
+
+/// Returns the canonical `xxh64` sprite key for `appleskin:textures/icons.png`.
+@budget(max_heap_allocs: 0)
+pub fn mod_icons_key() -> u64 {
+    prim.id_hash_full(MOD_ICONS_PATH)
+}
+
+/// Returns the canonical `xxh64` sprite key for `appleskin:textures/gui/sprites/tooltip_hunger_outline.png`.
+@budget(max_heap_allocs: 0)
+pub fn hunger_outline_key() -> u64 {
+    prim.id_hash_full(HUNGER_OUTLINE_PATH)
+}
+
+/// Returns the vanilla GUI sprite texture path for `(is_rotten, kind)`.
+@budget(max_heap_allocs: 0)
+pub fn food_sprite_path(is_rotten: bool, kind: FoodType) -> str {
+    match kind {
+        .Empty => if is_rotten { FOOD_EMPTY_HUNGER_PATH } else { FOOD_EMPTY_PATH },
+        .Half => if is_rotten { FOOD_HALF_HUNGER_PATH } else { FOOD_HALF_PATH },
+        .Full => if is_rotten { FOOD_FULL_HUNGER_PATH } else { FOOD_FULL_PATH },
+    }
+}
+
+/// Returns the vanilla GUI atlas sprite ID (`minecraft:hud/...`) for `(is_rotten, kind)`.
+@budget(max_heap_allocs: 0)
+pub fn food_sprite_id(is_rotten: bool, kind: FoodType) -> str {
+    match kind {
+        .Empty => if is_rotten { "minecraft:hud/food_empty_hunger" } else { "minecraft:hud/food_empty" },
+        .Half => if is_rotten { "minecraft:hud/food_half_hunger" } else { "minecraft:hud/food_half" },
+        .Full => if is_rotten { "minecraft:hud/food_full_hunger" } else { "minecraft:hud/food_full" },
+    }
+}
+
+/// Returns the canonical `xxh64` sprite key for a vanilla food GUI sprite.
+@budget(max_heap_allocs: 0)
+pub fn food_sprite_key(is_rotten: bool, kind: FoodType) -> u64 {
+    prim.id_hash_full(food_sprite_path(is_rotten, kind))
+}
+
+/// Returns the vanilla GUI sprite texture path for `(hardcore, kind)`.
+@budget(max_heap_allocs: 0)
+pub fn heart_sprite_path(hardcore: bool, kind: HeartType) -> str {
+    match kind {
+        .Container => if hardcore { HEART_HARDCORE_CONTAINER_PATH } else { HEART_CONTAINER_PATH },
+        .Full => if hardcore { HEART_HARDCORE_FULL_PATH } else { HEART_FULL_PATH },
+        .Half => if hardcore { HEART_HARDCORE_HALF_PATH } else { HEART_HALF_PATH },
+    }
+}
+
+/// Returns the vanilla GUI atlas sprite ID (`minecraft:hud/heart/...`) for `(hardcore, kind)`.
+@budget(max_heap_allocs: 0)
+pub fn heart_sprite_id(hardcore: bool, kind: HeartType) -> str {
+    match kind {
+        .Container => if hardcore { "minecraft:hud/heart/container_hardcore" } else { "minecraft:hud/heart/container" },
+        .Full => if hardcore { "minecraft:hud/heart/hardcore_full" } else { "minecraft:hud/heart/full" },
+        .Half => if hardcore { "minecraft:hud/heart/hardcore_half" } else { "minecraft:hud/heart/half" },
+    }
+}
+
+/// Returns the canonical `xxh64` sprite key for a vanilla heart GUI sprite.
+@budget(max_heap_allocs: 0)
+pub fn heart_sprite_key(hardcore: bool, kind: HeartType) -> u64 {
+    prim.id_hash_full(heart_sprite_path(hardcore, kind))
+}

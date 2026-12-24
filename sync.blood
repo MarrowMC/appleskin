@@ -1,0 +1,639 @@
+namespace appleskin
+
+// Server-to-client synchronization codecs and delta-throttled trackers matching
+// upstream `SyncHandler`, `ClientSyncHandler`, `SaturationSyncPayload`,
+// `ExhaustionSyncPayload`, and `NaturalRegenerationSyncPayload`.
+//
+// Wire framing matches upstream `FriendlyByteBuf` encodings:
+// - `appleskin:saturation`: 4-byte big-endian IEEE-754 `f32`
+// - `appleskin:exhaustion`: 4-byte big-endian IEEE-754 `f32`
+// - `appleskin:natural_regeneration`: 1-byte boolean (`0x00` or `0x01`)
+//
+// AppleSkin accepts zero C2S packets. All S2C decoders fail closed on wrong
+// length, `NaN`, infinity, negative values, out-of-range values, and non-0/1
+// boolean bytes, and normalize `-0.0` to `+0.0`.
+
+/// Channel identifier for saturation S2C sync packets.
+pub const CHANNEL_SATURATION: str = "appleskin:saturation"
+/// Channel identifier for exhaustion S2C sync packets.
+pub const CHANNEL_EXHAUSTION: str = "appleskin:exhaustion"
+/// Channel identifier for `natural_health_regeneration` gamerule S2C sync packets.
+pub const CHANNEL_NATURAL_REGEN: str = "appleskin:natural_regeneration"
+
+/// Exact wire byte length of `SaturationSync` and `ExhaustionSync` payloads.
+pub const SYNC_FLOAT_BYTES: u64 = 4u64
+/// Exact wire byte length of `NaturalRegenerationSync` payloads.
+pub const SYNC_BOOL_BYTES: u64 = 1u64
+
+/// Minimum absolute exhaustion change before sending a new `ExhaustionSync` packet,
+/// matching upstream `SyncHandler` (`0.01f`).
+pub const EXHAUSTION_SYNC_EPSILON: f32 = 0.01f32
+
+/// Upper sanity bound accepted for synced saturation values (vanilla caps at `20.0`).
+pub const MAX_SYNC_SATURATION: f32 = 1024.0f32
+/// Upper sanity bound accepted for synced exhaustion values (vanilla caps at `40.0`).
+pub const MAX_SYNC_EXHAUSTION: f32 = 1024.0f32
+
+/// Maximum simultaneously tracked players on the server (matches Marrow's `MAX_PLAYERS`).
+pub const MAX_TRACKED_PLAYERS: u64 = 256u64
+
+/// Maximum S2C packets drained per channel in a single `on_net_s2c` call.
+pub const MAX_S2C_DRAIN_PER_CHANNEL: u32 = 64u32
+
+/// Failure reason returned when decoding a malformed or out-of-range S2C sync payload.
+@derive(Copy, Eq)
+pub enum SyncDecodeError {
+    /// Payload length did not match the exact expected size.
+    BadLength
+    /// Float payload was `NaN` or `+/-Infinity`.
+    NonFinite
+    /// Float payload was negative or exceeded the sanity bound.
+    OutOfRange
+    /// Boolean payload byte was neither `0x00` nor `0x01`.
+    BadBool
+}
+
+/// Returns the canonical `xxh64` channel hash for `appleskin:saturation`.
+@budget(max_heap_allocs: 0)
+pub fn channel_saturation_hash() -> u64 {
+    prim.id_hash_full(CHANNEL_SATURATION)
+}
+
+/// Returns the canonical `xxh64` channel hash for `appleskin:exhaustion`.
+@budget(max_heap_allocs: 0)
+pub fn channel_exhaustion_hash() -> u64 {
+    prim.id_hash_full(CHANNEL_EXHAUSTION)
+}
+
+/// Returns the canonical `xxh64` channel hash for `appleskin:natural_regeneration`.
+@budget(max_heap_allocs: 0)
+pub fn channel_natural_regen_hash() -> u64 {
+    prim.id_hash_full(CHANNEL_NATURAL_REGEN)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_f32_be(v: f32) -> [u8; 4] {
+    let norm: f32 = if v == 0.0f32 { 0.0f32 } else { v }
+    let bits: u32 = norm.to_bits()
+    [
+        ((bits >> 24u32) & 0xFFu32).to_u8(),
+        ((bits >> 16u32) & 0xFFu32).to_u8(),
+        ((bits >> 8u32) & 0xFFu32).to_u8(),
+        (bits & 0xFFu32).to_u8(),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_bounded_f32_be(raw: [u8], max_val: f32) -> Result<f32, SyncDecodeError> {
+    if raw.len() != SYNC_FLOAT_BYTES {
+        return .Err(.BadLength)
+    }
+    let bits: u32 = (raw[0u64].to_u32() << 24u32)
+        | (raw[1u64].to_u32() << 16u32)
+        | (raw[2u64].to_u32() << 8u32)
+        | raw[3u64].to_u32()
+    let v: f32 = std.f32.from_bits(bits)
+    if !std.f32.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v < 0.0f32 || v > max_val {
+        return .Err(.OutOfRange)
+    }
+    .Ok(if v == 0.0f32 { 0.0f32 } else { v })
+}
+
+/// Encodes a `SaturationSync` payload, returning `.None` if `saturation` is non-finite or out of range.
+@budget(max_heap_allocs: 0)
+pub fn encode_saturation_sync(saturation: f32) -> Option<[u8; 4]> {
+    if !std.f32.is_finite(saturation) || saturation < 0.0f32 || saturation > MAX_SYNC_SATURATION {
+        return .None
+    }
+    .Some(encode_f32_be(saturation))
+}
+
+/// Strictly decodes a `SaturationSync` payload (4-byte big-endian `f32`).
+@budget(max_heap_allocs: 0)
+pub fn decode_saturation_sync(raw: [u8]) -> Result<f32, SyncDecodeError> {
+    decode_bounded_f32_be(raw, MAX_SYNC_SATURATION)
+}
+
+/// Encodes an `ExhaustionSync` payload, returning `.None` if `exhaustion` is non-finite or out of range.
+@budget(max_heap_allocs: 0)
+pub fn encode_exhaustion_sync(exhaustion: f32) -> Option<[u8; 4]> {
+    if !std.f32.is_finite(exhaustion) || exhaustion < 0.0f32 || exhaustion > MAX_SYNC_EXHAUSTION {
+        return .None
+    }
+    .Some(encode_f32_be(exhaustion))
+}
+
+/// Strictly decodes an `ExhaustionSync` payload (4-byte big-endian `f32`).
+@budget(max_heap_allocs: 0)
+pub fn decode_exhaustion_sync(raw: [u8]) -> Result<f32, SyncDecodeError> {
+    decode_bounded_f32_be(raw, MAX_SYNC_EXHAUSTION)
+}
+
+/// Encodes a `NaturalRegenerationSync` payload (1 byte: `0x00` or `0x01`).
+@budget(max_heap_allocs: 0)
+pub fn encode_natural_regen_sync(enabled: bool) -> [u8; 1] {
+    [if enabled { 1u8 } else { 0u8 }]
+}
+
+/// Strictly decodes a `NaturalRegenerationSync` payload (rejects bytes other than `0x00` and `0x01`).
+@budget(max_heap_allocs: 0)
+pub fn decode_natural_regen_sync(raw: [u8]) -> Result<bool, SyncDecodeError> {
+    if raw.len() != SYNC_BOOL_BYTES {
+        return .Err(.BadLength)
+    }
+    match raw[0u64] {
+        0u8 => .Ok(false),
+        1u8 => .Ok(true),
+        _ => .Err(.BadBool),
+    }
+}
+
+/// Stable per-player key used by `ServerSyncTracker` (UUID when available, else entity ID).
+@derive(Copy, Eq)
+pub struct PlayerSyncKey {
+    /// `true` when `hi`/`lo` hold the player's UUID; `false` when `lo` holds `player_id`.
+    pub is_uuid: bool
+    /// High 64 bits of UUID (`0` when `!is_uuid`).
+    pub hi: u64
+    /// Low 64 bits of UUID, or `player_id` when `!is_uuid`.
+    pub lo: u64
+}
+
+/// Constructs a `PlayerSyncKey` from an optional UUID and fallback `player_id`.
+@budget(max_heap_allocs: 0)
+pub fn player_sync_key(player_id: u32, uuid: Option<(u64, u64)>) -> PlayerSyncKey {
+    match uuid {
+        .Some((hi, lo)) => if hi != 0u64 || lo != 0u64 {
+            PlayerSyncKey { is_uuid: true, hi, lo }
+        } else {
+            PlayerSyncKey { is_uuid: false, hi: 0u64, lo: player_id.to_u64() }
+        },
+        .None => PlayerSyncKey { is_uuid: false, hi: 0u64, lo: player_id.to_u64() },
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PlayerSyncSlot {
+    pub active: bool
+    pub player_id: u32
+    pub key: PlayerSyncKey
+    pub has_saturation: bool
+    pub last_saturation: f32
+    pub has_exhaustion: bool
+    pub last_exhaustion: f32
+    pub seen_epoch: u32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn player_sync_slot_empty() -> PlayerSyncSlot {
+    PlayerSyncSlot {
+        active: false
+        player_id: 0u32
+        key: PlayerSyncKey { is_uuid: false, hi: 0u64, lo: 0u64 }
+        has_saturation: false
+        last_saturation: 0.0f32
+        has_exhaustion: false
+        last_exhaustion: 0.0f32
+        seen_epoch: 0u32
+    }
+}
+
+/// Bounded, zero-allocation server-side delta tracker matching upstream `SyncHandler`.
+pub struct ServerSyncTracker {
+    /// Fixed-capacity table of tracked players (lives inside heap-boxed `LiveState`).
+    priv slots: Vec<PlayerSyncSlot>
+    /// Last synced `GameRules.NATURAL_HEALTH_REGENERATION` value (defaults to `true`).
+    pub natural_regeneration: bool
+    /// Monotonic tick epoch used to prune disconnected players without allocating.
+    priv epoch: u32
+}
+
+/// Creates a `ServerSyncTracker` preallocated for `MAX_TRACKED_PLAYERS` slots.
+pub fn ServerSyncTracker.new() -> ServerSyncTracker {
+    let slots: Vec<PlayerSyncSlot> = Vec.with_capacity<PlayerSyncSlot>(MAX_TRACKED_PLAYERS)
+    let i: u64 = 0u64
+    while i < MAX_TRACKED_PLAYERS {
+        slots.push(player_sync_slot_empty())
+        i += 1u64
+    }
+    ServerSyncTracker {
+        slots
+        natural_regeneration: true
+        epoch: 1u32
+    }
+}
+
+/// Clears all tracked player records and resets `natural_regeneration` to `true`.
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.reset(mut tr: ServerSyncTracker) {
+    let i: u64 = 0u64
+    while i < tr.slots.len() {
+        tr.slots[i] = player_sync_slot_empty()
+        i += 1u64
+    }
+    tr.natural_regeneration = true
+    tr.epoch = 1u32
+}
+
+/// Returns the number of currently tracked players.
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.active_count(tr: ServerSyncTracker) -> u32 {
+    let c: u32 = 0u32
+    let i: u64 = 0u64
+    while i < tr.slots.len() {
+        if tr.slots[i].active {
+            c += 1u32
+        }
+        i += 1u64
+    }
+    c
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_or_alloc_slot(mut tracker: ServerSyncTracker, player_id: u32, key: PlayerSyncKey) -> Option<u64> {
+    let free_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < tracker.slots.len() {
+        if tracker.slots[i].active {
+            if tracker.slots[i].key == key {
+                tracker.slots[i].player_id = player_id
+                tracker.slots[i].seen_epoch = tracker.epoch
+                return .Some(i)
+            }
+        } else if free_idx is .None {
+            free_idx = .Some(i)
+        }
+        i += 1u64
+    }
+    if free_idx is .Some(idx) {
+        tracker.slots[idx] = PlayerSyncSlot {
+            active: true
+            player_id
+            key
+            has_saturation: false
+            last_saturation: 0.0f32
+            has_exhaustion: false
+            last_exhaustion: 0.0f32
+            seen_epoch: tracker.epoch
+        }
+        return .Some(idx)
+    }
+    .None
+}
+
+/// Clears cached saturation/exhaustion for a joining player and returns `true`
+/// when `NaturalRegenerationSync(false)` must be sent (matching upstream `onPlayerLoggedIn`).
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.on_player_join(mut tr: ServerSyncTracker, player_id: u32, key: PlayerSyncKey) -> bool {
+    tr.remove_player(player_id, key)
+    !tr.natural_regeneration
+}
+
+/// Removes cached sync state for a disconnecting player.
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.remove_player(mut tr: ServerSyncTracker, player_id: u32, key: PlayerSyncKey) {
+    let i: u64 = 0u64
+    while i < tr.slots.len() {
+        if tr.slots[i].active
+            && (tr.slots[i].key == key || (player_id != 0u32 && tr.slots[i].player_id == player_id))
+        {
+            tr.slots[i] = player_sync_slot_empty()
+        }
+        i += 1u64
+    }
+}
+
+/// Begins a server-tick sweep so `end_sweep` can evict absent players.
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+pub fn ServerSyncTracker.begin_sweep(mut tr: ServerSyncTracker) {
+    tr.epoch += 1u32
+    if tr.epoch == 0u32 {
+        tr.epoch = 1u32
+    }
+}
+
+/// Evicts any tracked player not touched since the matching `begin_sweep`.
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.end_sweep(mut tr: ServerSyncTracker) {
+    let i: u64 = 0u64
+    while i < tr.slots.len() {
+        if tr.slots[i].active && tr.slots[i].seen_epoch != tr.epoch {
+            tr.slots[i] = player_sync_slot_empty()
+        }
+        i += 1u64
+    }
+}
+
+/// Returns `true` when `saturation` should be sent to `player_id` (first sample
+/// or any exact change, matching upstream `SyncHandler.onPlayerUpdate`).
+/// Call `commit_saturation` only after `Net.send_player` succeeds so failed sends retry.
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.should_send_saturation(
+    mut tr: ServerSyncTracker,
+    player_id: u32,
+    key: PlayerSyncKey,
+    saturation: f32,
+) -> bool {
+    if !std.f32.is_finite(saturation) || saturation < 0.0f32 || saturation > MAX_SYNC_SATURATION {
+        return false
+    }
+    let norm: f32 = if saturation == 0.0f32 { 0.0f32 } else { saturation }
+    let .Some(idx) = find_or_alloc_slot(mut tr, player_id, key) else {
+        return false
+    }
+    !tr.slots[idx].has_saturation || tr.slots[idx].last_saturation != norm
+}
+
+/// Records `saturation` as sent for `(player_id, key)`.
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.commit_saturation(
+    mut tr: ServerSyncTracker,
+    player_id: u32,
+    key: PlayerSyncKey,
+    saturation: f32,
+) {
+    let norm: f32 = if saturation == 0.0f32 { 0.0f32 } else { saturation }
+    if find_or_alloc_slot(mut tr, player_id, key) is .Some(idx) {
+        tr.slots[idx].has_saturation = true
+        tr.slots[idx].last_saturation = norm
+    }
+}
+
+/// Returns `true` when `exhaustion` should be sent to `player_id` (first sample
+/// or `|last - cur| >= 0.01`, matching upstream `SyncHandler.onPlayerUpdate`).
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.should_send_exhaustion(
+    mut tr: ServerSyncTracker,
+    player_id: u32,
+    key: PlayerSyncKey,
+    exhaustion: f32,
+) -> bool {
+    if !std.f32.is_finite(exhaustion) || exhaustion < 0.0f32 || exhaustion > MAX_SYNC_EXHAUSTION {
+        return false
+    }
+    let norm: f32 = if exhaustion == 0.0f32 { 0.0f32 } else { exhaustion }
+    let .Some(idx) = find_or_alloc_slot(mut tr, player_id, key) else {
+        return false
+    }
+    !tr.slots[idx].has_exhaustion
+        || std.f32.abs(tr.slots[idx].last_exhaustion - norm) >= EXHAUSTION_SYNC_EPSILON
+}
+
+/// Records `exhaustion` as sent for `(player_id, key)`.
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.commit_exhaustion(
+    mut tr: ServerSyncTracker,
+    player_id: u32,
+    key: PlayerSyncKey,
+    exhaustion: f32,
+) {
+    let norm: f32 = if exhaustion == 0.0f32 { 0.0f32 } else { exhaustion }
+    if find_or_alloc_slot(mut tr, player_id, key) is .Some(idx) {
+        tr.slots[idx].has_exhaustion = true
+        tr.slots[idx].last_exhaustion = norm
+    }
+}
+
+/// Updates the tracked `natural_regeneration` gamerule, returning `true` when
+/// the value changed and must be broadcast to players.
+@budget(max_heap_allocs: 0)
+pub fn ServerSyncTracker.poll_natural_regen(mut tr: ServerSyncTracker, current: bool) -> bool {
+    if tr.natural_regeneration != current {
+        tr.natural_regeneration = current
+        true
+    } else {
+        false
+    }
+}
+
+/// Sends a `SaturationSync` packet if needed; returns `true` when a packet was queued.
+pub fn sync_player_saturation(
+    mut tracker: ServerSyncTracker,
+    player_id: u32,
+    key: PlayerSyncKey,
+    saturation: f32,
+) -> bool needs { marrow.Net } {
+    if player_id == 0u32 || !tracker.should_send_saturation(player_id, key, saturation) {
+        return false
+    }
+    let .Some(payload) = encode_saturation_sync(saturation) else {
+        return false
+    }
+    if marrow.Net.send_player(player_id, channel_saturation_hash(), payload) {
+        tracker.commit_saturation(player_id, key, saturation)
+        true
+    } else {
+        false
+    }
+}
+
+/// Sends an `ExhaustionSync` packet if needed; returns `true` when a packet was queued.
+pub fn sync_player_exhaustion(
+    mut tracker: ServerSyncTracker,
+    player_id: u32,
+    key: PlayerSyncKey,
+    exhaustion: f32,
+) -> bool needs { marrow.Net } {
+    if player_id == 0u32 || !tracker.should_send_exhaustion(player_id, key, exhaustion) {
+        return false
+    }
+    let .Some(payload) = encode_exhaustion_sync(exhaustion) else {
+        return false
+    }
+    if marrow.Net.send_player(player_id, channel_exhaustion_hash(), payload) {
+        tracker.commit_exhaustion(player_id, key, exhaustion)
+        true
+    } else {
+        false
+    }
+}
+
+/// Broadcasts `NaturalRegenerationSync` to every player in `players` when `current` changes.
+pub fn sync_natural_regeneration(
+    mut tracker: ServerSyncTracker,
+    players: [u32],
+    current: bool,
+) -> u32 needs { marrow.Net } {
+    if !tracker.poll_natural_regen(current) {
+        return 0u32
+    }
+    let payload: [u8; 1] = encode_natural_regen_sync(current)
+    let ch: u64 = channel_natural_regen_hash()
+    let sent: u32 = 0u32
+    let i: u64 = 0u64
+    while i < players.len() {
+        let pid: u32 = players[i]
+        if pid != 0u32 && marrow.Net.send_player(pid, ch, payload) {
+            sent += 1u32
+        }
+        i += 1u64
+    }
+    sent
+}
+
+/// Client-side mirror of values synced from an AppleSkin-enabled server.
+///
+/// When connected to a vanilla server without AppleSkin, `has_saturation` and
+/// `has_exhaustion` remain `false` so callers gracefully fall back to the local
+/// `PlayerVitals` values, and `natural_regeneration` defaults to `true`.
+@derive(Copy, Eq)
+pub struct ClientSyncState {
+    /// `true` once at least one valid `SaturationSync` packet arrived this session.
+    pub has_saturation: bool
+    /// Latest validated server-synced saturation level.
+    pub saturation: f32
+    /// `true` once at least one valid `ExhaustionSync` packet arrived this session.
+    pub has_exhaustion: bool
+    /// Latest validated server-synced exhaustion level.
+    pub exhaustion: f32
+    /// Latest validated `natural_health_regeneration` gamerule (defaults to `true`).
+    pub natural_regeneration: bool
+    /// Count of malformed or out-of-range S2C packets dropped this session.
+    pub rejected_packets: u64
+}
+
+/// Returns a fresh `ClientSyncState` with default client-only assumptions.
+@budget(max_heap_allocs: 0)
+pub fn ClientSyncState.new() -> ClientSyncState {
+    ClientSyncState {
+        has_saturation: false
+        saturation: 0.0f32
+        has_exhaustion: false
+        exhaustion: 0.0f32
+        natural_regeneration: true
+        rejected_packets: 0u64
+    }
+}
+
+/// Resets synced state (called on world load and shutdown).
+@budget(max_heap_allocs: 0)
+pub fn ClientSyncState.reset(mut cs: ClientSyncState) {
+    cs = ClientSyncState.new()
+}
+
+/// Returns the effective saturation: server-synced when present, else sanitized `local_saturation`.
+@budget(max_heap_allocs: 0)
+pub fn ClientSyncState.effective_saturation(cs: ClientSyncState, local_saturation: f32) -> f32 {
+    if cs.has_saturation {
+        cs.saturation
+    } else if std.f32.is_finite(local_saturation) && local_saturation > 0.0f32 {
+        local_saturation
+    } else {
+        0.0f32
+    }
+}
+
+/// Returns the effective exhaustion: server-synced when present, else sanitized `local_exhaustion`.
+@budget(max_heap_allocs: 0)
+pub fn ClientSyncState.effective_exhaustion(cs: ClientSyncState, local_exhaustion: f32) -> f32 {
+    if cs.has_exhaustion {
+        cs.exhaustion
+    } else if std.f32.is_finite(local_exhaustion) && local_exhaustion > 0.0f32 {
+        local_exhaustion
+    } else {
+        0.0f32
+    }
+}
+
+/// Applies one raw `SaturationSync` payload; returns `false` and increments `rejected_packets` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn ClientSyncState.apply_saturation(mut cs: ClientSyncState, raw: [u8]) -> bool {
+    match decode_saturation_sync(raw) {
+        .Ok(v) => {
+            cs.saturation = v
+            cs.has_saturation = true
+            true
+        },
+        .Err(_) => {
+            cs.rejected_packets += 1u64
+            false
+        },
+    }
+}
+
+/// Applies one raw `ExhaustionSync` payload; returns `false` and increments `rejected_packets` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn ClientSyncState.apply_exhaustion(mut cs: ClientSyncState, raw: [u8]) -> bool {
+    match decode_exhaustion_sync(raw) {
+        .Ok(v) => {
+            cs.exhaustion = v
+            cs.has_exhaustion = true
+            true
+        },
+        .Err(_) => {
+            cs.rejected_packets += 1u64
+            false
+        },
+    }
+}
+
+/// Applies one raw `NaturalRegenerationSync` payload; returns `false` and increments `rejected_packets` if invalid.
+@budget(max_heap_allocs: 0)
+pub fn ClientSyncState.apply_natural_regen(mut cs: ClientSyncState, raw: [u8]) -> bool {
+    match decode_natural_regen_sync(raw) {
+        .Ok(v) => {
+            cs.natural_regeneration = v
+            true
+        },
+        .Err(_) => {
+            cs.rejected_packets += 1u64
+            false
+        },
+    }
+}
+
+/// Drains up to `MAX_S2C_DRAIN_PER_CHANNEL` inbound packets from each of the
+/// three AppleSkin S2C channels. Returns the number of accepted packets.
+pub fn drain_s2c_packets(mut state: ClientSyncState) -> u32 needs { marrow.Net } {
+    let accepted: u32 = 0u32
+    // 8-byte buffer detects oversized (>4B) packets via the returned `total_len`.
+    let buf: [u8; 8] = [0u8; 8]
+
+    let ch_sat: u64 = channel_saturation_hash()
+    let i: u32 = 0u32
+    while i < MAX_S2C_DRAIN_PER_CHANNEL {
+        let .Some((_sender, total_len)) = marrow.Net.recv(ch_sat, mut buf) else {
+            break
+        }
+        if total_len.to_u64() == SYNC_FLOAT_BYTES && state.apply_saturation(buf[0u64..SYNC_FLOAT_BYTES]) {
+            accepted += 1u32
+        } else if total_len.to_u64() != SYNC_FLOAT_BYTES {
+            state.rejected_packets += 1u64
+        }
+        i += 1u32
+    }
+
+    let ch_exh: u64 = channel_exhaustion_hash()
+    let j: u32 = 0u32
+    while j < MAX_S2C_DRAIN_PER_CHANNEL {
+        let .Some((_sender, total_len)) = marrow.Net.recv(ch_exh, mut buf) else {
+            break
+        }
+        if total_len.to_u64() == SYNC_FLOAT_BYTES && state.apply_exhaustion(buf[0u64..SYNC_FLOAT_BYTES]) {
+            accepted += 1u32
+        } else if total_len.to_u64() != SYNC_FLOAT_BYTES {
+            state.rejected_packets += 1u64
+        }
+        j += 1u32
+    }
+
+    let ch_reg: u64 = channel_natural_regen_hash()
+    let k: u32 = 0u32
+    while k < MAX_S2C_DRAIN_PER_CHANNEL {
+        let .Some((_sender, total_len)) = marrow.Net.recv(ch_reg, mut buf) else {
+            break
+        }
+        if total_len.to_u64() == SYNC_BOOL_BYTES && state.apply_natural_regen(buf[0u64..SYNC_BOOL_BYTES]) {
+            accepted += 1u32
+        } else if total_len.to_u64() != SYNC_BOOL_BYTES {
+            state.rejected_packets += 1u64
+        }
+        k += 1u32
+    }
+
+    accepted
+}

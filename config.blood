@@ -1,0 +1,376 @@
+namespace appleskin
+
+// Client-side configuration matching upstream `squeek.appleskin.ModConfig`
+// (9 options, identical names, defaults, and `[0.0, 1.0]` flash-alpha bounds).
+//
+// Persisted via `marrow.Save.cfg_get` / `cfg_set` into `<game_dir>/config/appleskin.bcfg`.
+// Note: upstream 26.4 moved F3 debug-line toggling into Minecraft's native
+// `BuiltInClientRegistries.DEBUG_SCREEN_ENTRY` (`appleskin:food_stats`) instead
+// of a `showFoodDebugInfo` field on `ModConfig`.
+
+/// Default peak alpha for flashing HUD overlay icons (`0.65`).
+pub const DEFAULT_MAX_HUD_OVERLAY_FLASH_ALPHA: f32 = 0.65f32
+
+/// Minimum allowed value for `maxHudOverlayFlashAlpha`.
+pub const MIN_HUD_OVERLAY_FLASH_ALPHA: f32 = 0.0f32
+
+/// Maximum allowed value for `maxHudOverlayFlashAlpha`.
+pub const MAX_HUD_OVERLAY_FLASH_ALPHA: f32 = 1.0f32
+
+/// Total number of upstream `ModConfig` options.
+pub const CONFIG_OPTION_COUNT: u32 = 9u32
+
+/// Config key: show food values in tooltip while holding Shift.
+pub const CFG_SHOW_FOOD_VALUES_IN_TOOLTIP: str = "showFoodValuesInTooltip"
+/// Config key: always show food values in tooltip without holding Shift.
+pub const CFG_SHOW_FOOD_VALUES_IN_TOOLTIP_ALWAYS: str = "showFoodValuesInTooltipAlways"
+/// Config key: show current saturation overlay on the hunger bar.
+pub const CFG_SHOW_SATURATION_HUD_OVERLAY: str = "showSaturationHudOverlay"
+/// Config key: show hunger/saturation restored by held food on the HUD.
+pub const CFG_SHOW_FOOD_VALUES_HUD_OVERLAY: str = "showFoodValuesHudOverlay"
+/// Config key: enable held-food HUD overlays for food in the off-hand.
+pub const CFG_SHOW_FOOD_VALUES_HUD_OVERLAY_WHEN_OFFHAND: str = "showFoodValuesHudOverlayWhenOffhand"
+/// Config key: show exhaustion progress bar behind the hunger bar.
+pub const CFG_SHOW_FOOD_EXHAUSTION_HUD_UNDERLAY: str = "showFoodExhaustionHudUnderlay"
+/// Config key: show estimated health restored by held food on the health bar.
+pub const CFG_SHOW_FOOD_HEALTH_HUD_OVERLAY: str = "showFoodHealthHudOverlay"
+/// Config key: animate HUD overlay icons to match vanilla shake/bob.
+pub const CFG_SHOW_VANILLA_ANIMATIONS_OVERLAY: str = "showVanillaAnimationsOverlay"
+/// Config key: peak alpha of flashing HUD overlay icons (`0.0..=1.0`).
+pub const CFG_MAX_HUD_OVERLAY_FLASH_ALPHA: str = "maxHudOverlayFlashAlpha"
+
+/// Translation key for the AppleSkin config screen title.
+pub const LANG_TITLE: str = "text.autoconfig.appleskin.title"
+
+/// All 9 client-side AppleSkin configuration options matching upstream `ModConfig`.
+@derive(Copy, Eq)
+pub struct Config {
+    /// Show hunger and saturation values in food tooltips while holding Shift.
+    pub show_food_values_in_tooltip: bool
+    /// Show hunger and saturation values in food tooltips without holding Shift.
+    pub show_food_values_in_tooltip_always: bool
+    /// Show current saturation level overlaid on the hunger bar.
+    pub show_saturation_hud_overlay: bool
+    /// Show hunger (and saturation when enabled) restored by held food.
+    pub show_food_values_hud_overlay: bool
+    /// Enable hunger, saturation, and health overlays for off-hand food.
+    pub show_food_values_hud_overlay_when_offhand: bool
+    /// Show food exhaustion as a progress bar behind the hunger bar.
+    pub show_food_exhaustion_hud_underlay: bool
+    /// Show estimated health restored by held food on the health bar.
+    pub show_food_health_hud_overlay: bool
+    /// Shake health and hunger overlays to match vanilla icon animations.
+    pub show_vanilla_animations_overlay: bool
+    /// Peak alpha of flashing HUD icons in `[0.0, 1.0]`.
+    pub max_hud_overlay_flash_alpha: f32
+}
+
+/// Returns a `Config` initialized to exact upstream `ModConfig` defaults.
+@budget(max_heap_allocs: 0)
+pub fn Config.defaults() -> Config {
+    Config {
+        show_food_values_in_tooltip: true
+        show_food_values_in_tooltip_always: true
+        show_saturation_hud_overlay: true
+        show_food_values_hud_overlay: true
+        show_food_values_hud_overlay_when_offhand: true
+        show_food_exhaustion_hud_underlay: true
+        show_food_health_hud_overlay: true
+        show_vanilla_animations_overlay: true
+        max_hud_overlay_flash_alpha: DEFAULT_MAX_HUD_OVERLAY_FLASH_ALPHA
+    }
+}
+
+/// Returns `cfg` with `max_hud_overlay_flash_alpha` sanitized to `[0.0, 1.0]`
+/// (non-finite values revert to `DEFAULT_MAX_HUD_OVERLAY_FLASH_ALPHA`).
+@budget(max_heap_allocs: 0)
+pub fn sanitize_config(cfg: Config) -> Config {
+    let alpha: f32 = if !std.f32.is_finite(cfg.max_hud_overlay_flash_alpha) {
+        DEFAULT_MAX_HUD_OVERLAY_FLASH_ALPHA
+    } else if cfg.max_hud_overlay_flash_alpha <= MIN_HUD_OVERLAY_FLASH_ALPHA {
+        MIN_HUD_OVERLAY_FLASH_ALPHA
+    } else if cfg.max_hud_overlay_flash_alpha >= MAX_HUD_OVERLAY_FLASH_ALPHA {
+        MAX_HUD_OVERLAY_FLASH_ALPHA
+    } else {
+        cfg.max_hud_overlay_flash_alpha
+    }
+    Config {
+        show_food_values_in_tooltip: cfg.show_food_values_in_tooltip
+        show_food_values_in_tooltip_always: cfg.show_food_values_in_tooltip_always
+        show_saturation_hud_overlay: cfg.show_saturation_hud_overlay
+        show_food_values_hud_overlay: cfg.show_food_values_hud_overlay
+        show_food_values_hud_overlay_when_offhand: cfg.show_food_values_hud_overlay_when_offhand
+        show_food_exhaustion_hud_underlay: cfg.show_food_exhaustion_hud_underlay
+        show_food_health_hud_overlay: cfg.show_food_health_hud_overlay
+        show_vanilla_animations_overlay: cfg.show_vanilla_animations_overlay
+        max_hud_overlay_flash_alpha: alpha
+    }
+}
+
+/// Returns `true` when `cfg` equals `Config.defaults()` within `1e-4` on alpha.
+@budget(max_heap_allocs: 0)
+pub fn config_is_default(cfg: Config) -> bool {
+    let d: Config = Config.defaults()
+    cfg.show_food_values_in_tooltip == d.show_food_values_in_tooltip
+        && cfg.show_food_values_in_tooltip_always == d.show_food_values_in_tooltip_always
+        && cfg.show_saturation_hud_overlay == d.show_saturation_hud_overlay
+        && cfg.show_food_values_hud_overlay == d.show_food_values_hud_overlay
+        && cfg.show_food_values_hud_overlay_when_offhand == d.show_food_values_hud_overlay_when_offhand
+        && cfg.show_food_exhaustion_hud_underlay == d.show_food_exhaustion_hud_underlay
+        && cfg.show_food_health_hud_overlay == d.show_food_health_hud_overlay
+        && cfg.show_vanilla_animations_overlay == d.show_vanilla_animations_overlay
+        && std.f32.is_finite(cfg.max_hud_overlay_flash_alpha)
+        && std.f32.abs(cfg.max_hud_overlay_flash_alpha - d.max_hud_overlay_flash_alpha) <= 0.0001f32
+}
+
+/// Parses a boolean config string (`true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`,
+/// ASCII case-insensitive, trimmed), returning `fallback` on invalid input.
+pub fn parse_bool_cfg(raw: str, fallback: bool) -> bool {
+    let t: str = raw.trim()
+    if ascii_eq_ignore_case(t, "true") || t == "1" || ascii_eq_ignore_case(t, "yes") || ascii_eq_ignore_case(t, "on") {
+        true
+    } else if ascii_eq_ignore_case(t, "false") || t == "0" || ascii_eq_ignore_case(t, "no") || ascii_eq_ignore_case(t, "off") {
+        false
+    } else {
+        fallback
+    }
+}
+
+/// Parses a flash-alpha config string, rejecting malformed, `NaN`, or infinite
+/// values (returning `fallback`) and clamping finite values into `[0.0, 1.0]`.
+pub fn parse_alpha_cfg(raw: str, fallback: f32) -> f32 {
+    let t: str = raw.trim()
+    if t.len() == 0u64 || t.len() > 64u64 {
+        return fallback
+    }
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(t)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(v) = parsed else {
+        return fallback
+    }
+    if !std.f64.is_finite(v) {
+        return fallback
+    }
+    if v <= 0.0f64 {
+        0.0f32
+    } else if v >= 1.0f64 {
+        1.0f32
+    } else {
+        v.to_f32()
+    }
+}
+
+/// Formats `alpha` (clamped to `[0.0, 1.0]`) as a fixed two-decimal string such as `"0.65"`.
+pub fn format_alpha_cfg(alpha: f32) -> str {
+    let safe: f32 = if !std.f32.is_finite(alpha) {
+        DEFAULT_MAX_HUD_OVERLAY_FLASH_ALPHA
+    } else {
+        clamp01_finite(alpha)
+    }
+    format_decimal_fixed_2(safe)
+}
+
+/// Returns `"true"` or `"false"` for `v`.
+@budget(max_heap_allocs: 0)
+pub fn format_bool_cfg(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Loads all 9 AppleSkin options from `marrow.Save.cfg_get` (`config/appleskin.bcfg`),
+/// falling back cleanly to upstream defaults for missing or malformed entries.
+pub fn load_config() -> Config needs { marrow.Save } {
+    let d: Config = Config.defaults()
+    let cfg: Config = Config {
+        show_food_values_in_tooltip: parse_bool_cfg(
+            marrow.Save.cfg_get(CFG_SHOW_FOOD_VALUES_IN_TOOLTIP, "true"),
+            d.show_food_values_in_tooltip,
+        )
+        show_food_values_in_tooltip_always: parse_bool_cfg(
+            marrow.Save.cfg_get(CFG_SHOW_FOOD_VALUES_IN_TOOLTIP_ALWAYS, "true"),
+            d.show_food_values_in_tooltip_always,
+        )
+        show_saturation_hud_overlay: parse_bool_cfg(
+            marrow.Save.cfg_get(CFG_SHOW_SATURATION_HUD_OVERLAY, "true"),
+            d.show_saturation_hud_overlay,
+        )
+        show_food_values_hud_overlay: parse_bool_cfg(
+            marrow.Save.cfg_get(CFG_SHOW_FOOD_VALUES_HUD_OVERLAY, "true"),
+            d.show_food_values_hud_overlay,
+        )
+        show_food_values_hud_overlay_when_offhand: parse_bool_cfg(
+            marrow.Save.cfg_get(CFG_SHOW_FOOD_VALUES_HUD_OVERLAY_WHEN_OFFHAND, "true"),
+            d.show_food_values_hud_overlay_when_offhand,
+        )
+        show_food_exhaustion_hud_underlay: parse_bool_cfg(
+            marrow.Save.cfg_get(CFG_SHOW_FOOD_EXHAUSTION_HUD_UNDERLAY, "true"),
+            d.show_food_exhaustion_hud_underlay,
+        )
+        show_food_health_hud_overlay: parse_bool_cfg(
+            marrow.Save.cfg_get(CFG_SHOW_FOOD_HEALTH_HUD_OVERLAY, "true"),
+            d.show_food_health_hud_overlay,
+        )
+        show_vanilla_animations_overlay: parse_bool_cfg(
+            marrow.Save.cfg_get(CFG_SHOW_VANILLA_ANIMATIONS_OVERLAY, "true"),
+            d.show_vanilla_animations_overlay,
+        )
+        max_hud_overlay_flash_alpha: parse_alpha_cfg(
+            marrow.Save.cfg_get(CFG_MAX_HUD_OVERLAY_FLASH_ALPHA, "0.65"),
+            d.max_hud_overlay_flash_alpha,
+        )
+    }
+    sanitize_config(cfg)
+}
+
+/// Persists all 9 sanitized AppleSkin options to `config/appleskin.bcfg` via `marrow.Save.cfg_set`.
+pub fn save_config(cfg: Config) needs { marrow.Save } {
+    let s: Config = sanitize_config(cfg)
+    marrow.Save.cfg_set(CFG_SHOW_FOOD_VALUES_IN_TOOLTIP, format_bool_cfg(s.show_food_values_in_tooltip))
+    marrow.Save.cfg_set(CFG_SHOW_FOOD_VALUES_IN_TOOLTIP_ALWAYS, format_bool_cfg(s.show_food_values_in_tooltip_always))
+    marrow.Save.cfg_set(CFG_SHOW_SATURATION_HUD_OVERLAY, format_bool_cfg(s.show_saturation_hud_overlay))
+    marrow.Save.cfg_set(CFG_SHOW_FOOD_VALUES_HUD_OVERLAY, format_bool_cfg(s.show_food_values_hud_overlay))
+    marrow.Save.cfg_set(CFG_SHOW_FOOD_VALUES_HUD_OVERLAY_WHEN_OFFHAND, format_bool_cfg(s.show_food_values_hud_overlay_when_offhand))
+    marrow.Save.cfg_set(CFG_SHOW_FOOD_EXHAUSTION_HUD_UNDERLAY, format_bool_cfg(s.show_food_exhaustion_hud_underlay))
+    marrow.Save.cfg_set(CFG_SHOW_FOOD_HEALTH_HUD_OVERLAY, format_bool_cfg(s.show_food_health_hud_overlay))
+    marrow.Save.cfg_set(CFG_SHOW_VANILLA_ANIMATIONS_OVERLAY, format_bool_cfg(s.show_vanilla_animations_overlay))
+    marrow.Save.cfg_set(CFG_MAX_HUD_OVERLAY_FLASH_ALPHA, format_alpha_cfg(s.max_hud_overlay_flash_alpha))
+}
+
+/// Returns the boolean option value at index `0..8` (`false` if out of range).
+@budget(max_heap_allocs: 0)
+pub fn config_get_bool(cfg: Config, idx: u32) -> bool {
+    match idx {
+        0u32 => cfg.show_food_values_in_tooltip,
+        1u32 => cfg.show_food_values_in_tooltip_always,
+        2u32 => cfg.show_saturation_hud_overlay,
+        3u32 => cfg.show_food_values_hud_overlay,
+        4u32 => cfg.show_food_values_hud_overlay_when_offhand,
+        5u32 => cfg.show_food_exhaustion_hud_underlay,
+        6u32 => cfg.show_food_health_hud_overlay,
+        7u32 => cfg.show_vanilla_animations_overlay,
+        _ => false,
+    }
+}
+
+/// Sets the boolean option value at index `0..8` (no-op if out of range).
+@budget(max_heap_allocs: 0)
+pub fn config_set_bool(mut cfg: Config, idx: u32, val: bool) {
+    match idx {
+        0u32 => { cfg.show_food_values_in_tooltip = val },
+        1u32 => { cfg.show_food_values_in_tooltip_always = val },
+        2u32 => { cfg.show_saturation_hud_overlay = val },
+        3u32 => { cfg.show_food_values_hud_overlay = val },
+        4u32 => { cfg.show_food_values_hud_overlay_when_offhand = val },
+        5u32 => { cfg.show_food_exhaustion_hud_underlay = val },
+        6u32 => { cfg.show_food_health_hud_overlay = val },
+        7u32 => { cfg.show_vanilla_animations_overlay = val },
+        _ => {},
+    }
+}
+
+/// Returns the upstream `text.autoconfig.appleskin.option.*` label key for option `0..9`.
+pub fn config_option_lang_key(idx: u32) -> str {
+    match idx {
+        0u32 => "text.autoconfig.appleskin.option.showFoodValuesInTooltip",
+        1u32 => "text.autoconfig.appleskin.option.showFoodValuesInTooltipAlways",
+        2u32 => "text.autoconfig.appleskin.option.showSaturationHudOverlay",
+        3u32 => "text.autoconfig.appleskin.option.showFoodValuesHudOverlay",
+        4u32 => "text.autoconfig.appleskin.option.showFoodValuesHudOverlayWhenOffhand",
+        5u32 => "text.autoconfig.appleskin.option.showFoodExhaustionHudUnderlay",
+        6u32 => "text.autoconfig.appleskin.option.showFoodHealthHudOverlay",
+        7u32 => "text.autoconfig.appleskin.option.showVanillaAnimationsOverlay",
+        8u32 => "text.autoconfig.appleskin.option.maxHudOverlayFlashAlpha",
+        _ => "",
+    }
+}
+
+/// Returns the upstream `text.autoconfig.appleskin.option.*.@Tooltip` key for option `0..9`.
+pub fn config_option_tooltip_key(idx: u32) -> str {
+    match idx {
+        0u32 => "text.autoconfig.appleskin.option.showFoodValuesInTooltip.@Tooltip",
+        1u32 => "text.autoconfig.appleskin.option.showFoodValuesInTooltipAlways.@Tooltip",
+        2u32 => "text.autoconfig.appleskin.option.showSaturationHudOverlay.@Tooltip",
+        3u32 => "text.autoconfig.appleskin.option.showFoodValuesHudOverlay.@Tooltip",
+        4u32 => "text.autoconfig.appleskin.option.showFoodValuesHudOverlayWhenOffhand.@Tooltip",
+        5u32 => "text.autoconfig.appleskin.option.showFoodExhaustionHudUnderlay.@Tooltip",
+        6u32 => "text.autoconfig.appleskin.option.showFoodHealthHudOverlay.@Tooltip",
+        7u32 => "text.autoconfig.appleskin.option.showVanillaAnimationsOverlay.@Tooltip",
+        8u32 => "text.autoconfig.appleskin.option.maxHudOverlayFlashAlpha.@Tooltip",
+        _ => "",
+    }
+}
+
+/// Returns the `en_us` fallback label for option `0..9` (matching `assets/appleskin/lang/en_us.json`).
+pub fn config_option_fallback_label(idx: u32) -> str {
+    match idx {
+        0u32 => "Show food values in tooltip",
+        1u32 => "Always show food values in tooltip",
+        2u32 => "Show saturation overlay",
+        3u32 => "Show hunger restored from held food",
+        4u32 => "Show overlays for food in off-hand",
+        5u32 => "Show exhaustion underlay",
+        6u32 => "Show estimated health overlay",
+        7u32 => "Animate HUD icons to match Minecraft",
+        8u32 => "Max alpha of flashing HUD icons",
+        _ => "",
+    }
+}
+
+/// Returns the `en_us` fallback tooltip for option `0..9` (matching `assets/appleskin/lang/en_us.json`).
+pub fn config_option_fallback_tooltip(idx: u32) -> str {
+    match idx {
+        0u32 => "If true, shows the hunger and saturation values of food in its tooltip while holding SHIFT",
+        1u32 => "If true, shows the hunger and saturation values of food in its tooltip automatically (without needing to hold SHIFT)",
+        2u32 => "If true, shows your current saturation level overlayed on the hunger bar",
+        3u32 => "If true, shows the hunger (and saturation if showSaturationHudOverlay is true) that would be restored by food you are currently holding",
+        4u32 => "If true, enables the hunger/saturation/health overlays for food in your off-hand",
+        5u32 => "If true, shows your food exhaustion as a progress bar behind the hunger bar",
+        6u32 => "If true, shows estimated health restored by food on the health bar",
+        7u32 => "If true, health/hunger overlay will shake to match Minecraft's icon animations",
+        8u32 => "Alpha value of the flashing icons at their most visible point (1.0 = fully opaque, 0.0 = fully transparent)",
+        _ => "",
+    }
+}
+
+/// Returns the stable UI widget identifier for config option `0..9`.
+pub fn config_option_widget_id(idx: u32) -> str {
+    match idx {
+        0u32 => "appleskin.cfg.showFoodValuesInTooltip",
+        1u32 => "appleskin.cfg.showFoodValuesInTooltipAlways",
+        2u32 => "appleskin.cfg.showSaturationHudOverlay",
+        3u32 => "appleskin.cfg.showFoodValuesHudOverlay",
+        4u32 => "appleskin.cfg.showFoodValuesHudOverlayWhenOffhand",
+        5u32 => "appleskin.cfg.showFoodExhaustionHudUnderlay",
+        6u32 => "appleskin.cfg.showFoodHealthHudOverlay",
+        7u32 => "appleskin.cfg.showVanillaAnimationsOverlay",
+        8u32 => "appleskin.cfg.maxHudOverlayFlashAlpha",
+        _ => "",
+    }
+}
+
+/// Reads a host-published boolean config flag (such as `hud.hidden` or `ui.mc_pause_screen`).
+pub fn read_host_flag(key: str) -> bool needs { marrow.Core } {
+    parse_bool_cfg(marrow.Core.cfg_get_str(key, "0"), false)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

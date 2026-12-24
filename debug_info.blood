@@ -1,0 +1,117 @@
+namespace appleskin
+
+// Debug-screen (F3) fact formatting matching upstream `DebugInfoHudEntry`:
+// - Registry key: `appleskin:food_stats`
+// - Group title: `"Food Stats"`
+// - Facts: `Hunger` (integer), `Saturation` (`#.##`), `Exhaustion` (`0.00/#.##`)
+
+/// Canonical `BuiltInClientRegistries.DEBUG_SCREEN_ENTRY` identifier.
+pub const DEBUG_ENTRY_ID: str = "appleskin:food_stats"
+
+/// Display title of the `DebugGroup` matching upstream `DebugInfoHudEntry.GROUP`.
+pub const DEBUG_GROUP_TITLE: str = "Food Stats"
+
+/// Fact label for current hunger level.
+pub const DEBUG_FACT_HUNGER: str = "Hunger"
+/// Fact label for current saturation level.
+pub const DEBUG_FACT_SATURATION: str = "Saturation"
+/// Fact label for current exhaustion level.
+pub const DEBUG_FACT_EXHAUSTION: str = "Exhaustion"
+
+/// Formatted F3 `Food Stats` fact values.
+pub struct DebugFoodFacts {
+    /// Formatted `Hunger` value (for example `"20"`).
+    pub hunger: str
+    /// Formatted `Saturation` value matching `DecimalFormat("#.##")` (for example `"5"`, `"12.8"`, `"0.25"`).
+    pub saturation: str
+    /// Formatted `Exhaustion` value matching `0.00/#.##` (for example `"1.35/4"`).
+    pub exhaustion: str
+}
+
+/// Rounds a non-negative finite `f64` multiplied by `100` using round-half-to-even,
+/// matching Java's default `DecimalFormat` `RoundingMode.HALF_EVEN`.
+@budget(max_heap_allocs: 0)
+priv fn round_hundredths_half_even(abs_val: f64) -> u64 {
+    let clamped: f64 = if !std.f64.is_finite(abs_val) || abs_val <= 0.0f64 {
+        0.0f64
+    } else if abs_val > 1_000_000_000.0f64 {
+        1_000_000_000.0f64
+    } else {
+        abs_val
+    }
+    let scaled: f64 = clamped * 100.0f64
+    let fl: f64 = std.f64.floor(scaled)
+    let frac: f64 = scaled - fl
+    let base: u64 = fl.to_u64()
+    if frac > 0.5f64 {
+        base + 1u64
+    } else if frac < 0.5f64 {
+        base
+    } else if (base & 1u64) == 1u64 {
+        base + 1u64
+    } else {
+        base
+    }
+}
+
+/// Formats `value` with up to 2 fractional digits and no trailing zeros,
+/// matching `new DecimalFormat("#.##")` (with `.` decimal separator).
+pub fn format_decimal_trimmed_2(value: f32) -> str {
+    if !std.f32.is_finite(value) {
+        return "0"
+    }
+    let neg: bool = value < 0.0f32
+    let abs_v: f64 = if neg { (-value).to_f64() } else { value.to_f64() }
+    let hundredths: u64 = round_hundredths_half_even(abs_v)
+    if hundredths == 0u64 {
+        return "0"
+    }
+    let whole: u64 = hundredths / 100u64
+    let frac: u64 = hundredths % 100u64
+    let out: str = if neg { "-" } else { "" }
+    std.text.push_u64(mut out, whole)
+    if frac == 0u64 {
+        return out
+    }
+    out.push(".")
+    let tens: u64 = frac / 10u64
+    let ones: u64 = frac % 10u64
+    std.text.push_u64(mut out, tens)
+    if ones != 0u64 {
+        std.text.push_u64(mut out, ones)
+    }
+    out
+}
+
+/// Formats `value` with exactly 2 fractional digits, matching `new DecimalFormat("0.00")`.
+pub fn format_decimal_fixed_2(value: f32) -> str {
+    if !std.f32.is_finite(value) {
+        return "0.00"
+    }
+    let neg: bool = value < 0.0f32
+    let abs_v: f64 = if neg { (-value).to_f64() } else { value.to_f64() }
+    let hundredths: u64 = round_hundredths_half_even(abs_v)
+    let whole: u64 = hundredths / 100u64
+    let frac: u64 = hundredths % 100u64
+    let out: str = if neg && hundredths != 0u64 { "-" } else { "" }
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    std.text.push_u64(mut out, frac / 10u64)
+    std.text.push_u64(mut out, frac % 10u64)
+    out
+}
+
+/// Builds the three formatted F3 `Food Stats` facts matching upstream `DebugInfoHudEntry.display`.
+pub fn build_debug_food_facts(food_level: i32, saturation: f32, exhaustion: f32) -> DebugFoodFacts {
+    let h: str = ""
+    std.text.push_i64(mut h, food_level.to_i64())
+    let sat: str = format_decimal_trimmed_2(saturation)
+    let exh: str = format_decimal_fixed_2(exhaustion)
+    exh.push("/")
+    exh.push(format_decimal_trimmed_2(MAX_EXHAUSTION))
+    DebugFoodFacts {
+        hunger: h
+        saturation: sat
+        exhaustion: exh
+    }
+}

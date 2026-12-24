@@ -1,0 +1,29 @@
+// Unofficial Marrow port of squeek502/AppleSkin (Unlicense).
+// Not made by, endorsed by, or affiliated with squeek502.
+Mod {
+    id: "appleskin"
+    name: "AppleSkin (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.6"
+    mc: ["26.4.1"]
+    license: "Unlicense"
+    authors: ["MarrowMC", "squeek502 (upstream)"]
+    repo: "https://github.com/MarrowMC/appleskin"
+    caps: [.WorldRead, .Input, .Hud, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .ServerTick,
+        .Hud2d,
+        .Input,
+        .PlayerJoin,
+        .PlayerLeave,
+        .NetS2c,
+        .WorldLoad,
+        .ConfigReload,
+        .ClientCommand
+    ]
+    deps: []
+}
