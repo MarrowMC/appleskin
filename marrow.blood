@@ -3,13 +3,29 @@
 Mod {
     id: "appleskin"
     name: "AppleSkin (Unofficial Marrow Port)"
-    version: "0.0.1"
+    version: "0.0.2"
     side: .Both
-    sdk: "^0.3.7"
+    sdk: "^0.3.8"
     mc: ["26.4.1"]
     license: "Unlicense"
-    authors: ["MarrowMC", "squeek502 (upstream)"]
+    description: "Adds food-related HUD improvements: food-value tooltips, saturation overlay, exhaustion underlay, held-food hunger and health previews, and F3 food stats. Unofficial Marrow port of squeek502/AppleSkin (v3.0.10)."
+    icon: "assets/appleskin/appleskin.png"
     repo: "https://github.com/MarrowMC/appleskin"
+    homepage: "https://github.com/MarrowMC/appleskin"
+    issues: "https://github.com/MarrowMC/appleskin/issues"
+    authors: ["MarrowMC", "squeek502 (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/appleskin" },
+        Credit { name: "squeek502 / Ryan Liptak (upstream)", role: "Author", homepage: "https://github.com/squeek502/AppleSkin" },
+        Credit { name: "Upstream AppleSkin contributors", role: "Contributor", homepage: "https://github.com/squeek502/AppleSkin/graphs/contributors" }
+    ]
+    links: [
+        Link { key: "Upstream", url: "https://github.com/squeek502/AppleSkin" },
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/appleskin" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/appleskin" }
+    ]
+    namespaces: ["appleskin"]
+    has_config_screen: true
     caps: [.WorldRead, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [
         .Init,
@@ -25,7 +41,20 @@ Mod {
         .NetS2c,
         .WorldLoad,
         .ConfigReload,
-        .ClientCommand
+        .ClientCommand,
+        .ScreenLifecycle
+    ]
+    commands: [
+        Command {
+            name: "appleskin"
+            side: .Client
+            executable: true
+            children: [
+                "config",
+                "reload",
+                "reset"
+            ]
+        }
     ]
     deps: []
 }

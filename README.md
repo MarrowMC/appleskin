@@ -17,7 +17,7 @@ Full 62/62 parity with upstream AppleSkin `3.0.10` (see [PARITY.md](PARITY.md)):
 - **Estimated health restored preview:** Smoothly pulsing hearts in `HUD_PHASE_POST_HEALTH` computed from exact Minecraft `26.4.1` `FoodData` fast/slow regeneration math plus `minecraft:regeneration` consume effects (such as Golden Apples). Honors `natural_health_regeneration`, hardcore hearts, absorption rows, and exact `Hud.getGuiTicks()` low-health and zero-saturation icon shake.
 - **Server-to-client sync:** Delta-throttled `appleskin:saturation`, `appleskin:exhaustion` (`>= 0.01` delta), and `appleskin:natural_regeneration` S2C packets with strict, fail-closed decoding and graceful client-only fallback when absent on a server.
 - **F3 debug screen entry:** Registers `appleskin:food_stats` (`Food Stats`) in `BuiltInClientRegistries.DEBUG_SCREEN_ENTRY` with live `Hunger`, `Saturation`, and `Exhaustion` facts.
-- **Native config screen and 22 locales:** Edit all 9 options in-game with `/appleskin` (dark-slate `kit_vanilla` 9-slice panel, square checkboxes, notched slider, hover tooltips, `Reset`/`Cancel`/`Done`). Includes all 22 upstream translations.
+- **Native config screen and 22 locales:** Edit all 9 options in-game with `/appleskin` or Mod Menu's Configure button (dark-slate `kit_vanilla` 9-slice panel, square checkboxes, notched slider, hover tooltips, `Reset`/`Cancel`/`Done`). Includes all 22 upstream translations.
 
 ## Commands
 
@@ -46,7 +46,7 @@ Settings live in `<game_dir>/config/appleskin.bcfg`:
 ## Capabilities & Requirements
 
 - **Minecraft:** `26.4.1` (standalone vanilla, no other mod loader)
-- **Marrow:** `v0.3.8+` (built against post-`v0.3.7` `259ac118`, `SDK_SCHEMA_HASH = 0xC445AA1F434E8AB4`, `sdk: "^0.3.7"`)
+- **Marrow:** `v0.3.8+` (`sdk: "^0.3.8"`, verified on `v0.3.9` / `40b25370`)
 - **Capabilities (minimal, no `WorldWrite`, no `Render`, no host caps):** `WorldRead`, `Input`, `Hud`, `Assets`, `Net`, `Save`
 
 ## Development

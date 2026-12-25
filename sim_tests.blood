@@ -752,3 +752,133 @@ test "sim_hook_wrappers_zero_heap_allocs_over_noop_vtable" {
         }
     }
 }
+
+test "sim_screen_lifecycle_open_config_title_and_modmenu_stack" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let modmenu_sid: u16 = 0x4D4Du16
+    provide { marrow.SimHost(sim) } {
+        on_init()
+
+        // 1. Ignore OPEN_CONFIG targeted at a different mod.
+        marrow.sim_set_command_text(sim, "other_mod")
+        marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: marrow.SCREEN_KIND_TITLE
+            flags: 0u32
+            width: 640u16
+            height: 360u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: prim.id_hash_full("other_mod")
+        }))
+        on_screen_lifecycle()
+        assert !marrow.Ui.gui_screen_open()
+
+        // 2. Open over TitleScreen (no world -> ALLOW_OVER_MENU | MENU_BG, no PAUSE).
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            st.viewport_w = 640i32
+            st.viewport_h = 360i32
+            st.screen_meta.vanilla_parent_screen = marrow.SCREEN_KIND_TITLE
+            st.gui_screen_open = true
+            st.gui_screen_id = 0u32
+        })
+        marrow.sim_set_command_text(sim, "appleskin")
+        marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: marrow.SCREEN_KIND_TITLE
+            flags: 0u32
+            width: 640u16
+            height: 360u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: prim.id_hash_full("appleskin")
+        }))
+        on_screen_lifecycle()
+        assert marrow.Ui.gui_screen_open()
+        assert marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+        let title_flags: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+            st.screen_meta.screen_flags
+        })
+        assert title_flags == (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG)
+
+        // Close via Done.
+        marrow.sim_set_screen_event(sim, .None)
+        marrow.sim_click(sim, "appleskin.cfg.done")
+        on_hud_2d()
+        assert marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32()
+
+        // 3. Open nested over Mod Menu in-world -> ALLOW_OVER_MENU | MENU_BG | PAUSE.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            st.clicks.clear()
+            st.screen_meta.vanilla_parent_screen = marrow.SCREEN_KIND_PAUSE
+            st.gui_screen_open = true
+            st.gui_screen_id = modmenu_sid.to_u32()
+        })
+        marrow.sim_set_command_text(sim, "")
+        marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: marrow.SCREEN_KIND_MARROW
+            flags: marrow.SCREEN_EV_IN_WORLD
+            width: 640u16
+            height: 360u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: prim.id_hash_full("appleskin")
+        }))
+        on_screen_lifecycle()
+        assert marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+        let pause_flags: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+            st.screen_meta.screen_flags
+        })
+        assert pause_flags == (marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG | marrow.SCREEN_FLAG_PAUSE)
+
+        // Toggle without saving, then press Escape -> cancels event, discards draft, pops back to Mod Menu.
+        marrow.sim_set_screen_event(sim, .None)
+        marrow.sim_click(sim, "appleskin.cfg.showSaturationHudOverlay")
+        on_hud_2d()
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_input()
+        assert marrow.sim_event_cancelled(sim)
+        assert load_config().show_saturation_hud_overlay
+        assert marrow.Ui.gui_screen_id() == modmenu_sid.to_u32()
+
+        // 4. External SCREEN_EVENT_CLOSE clears open state cleanly.
+        marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+            screen_kind: marrow.SCREEN_KIND_MARROW
+            flags: marrow.SCREEN_EV_IN_WORLD
+            width: 640u16
+            height: 360u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: prim.id_hash_full("appleskin")
+        }))
+        on_screen_lifecycle()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+            st.gui_screen_open = false
+            st.gui_screen_id = 0u32
+        })
+        marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+            kind: marrow.SCREEN_EVENT_CLOSE
+            screen_kind: marrow.SCREEN_KIND_MARROW
+            flags: 0u32
+            width: 0u16
+            height: 0u16
+            class_hash: 0u64
+            parent_class_hash: 0u64
+            target_mod_hash: 0u64
+        }))
+        on_screen_lifecycle()
+        marrow.sim_set_screen_event(sim, .None)
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert !sl[0u64].config_screen.open
+        release_state(move lease)
+    }
+}
