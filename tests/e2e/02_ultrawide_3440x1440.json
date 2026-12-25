@@ -1,8 +1,8 @@
 {
   "version": 1,
   "id": "02_ultrawide_3440x1440",
-  "title": "AppleSkin Live Slice: Ultrawide 3440x1440 (guiScale 3) Alignment Check",
-  "description": "Captures the live saturation overlay and /appleskin config screen at 3440x1440 (guiScale 3, 1147x480 GUI space) to verify alignment and document GAP-9 ui48 projection drift.",
+  "title": "AppleSkin Full Parity Ultrawide 3440x1440 (guiScale 3)",
+  "description": "Verifies 0-pixel alignment at 3440x1440 (guiScale 3, 1147x480 GUI space) for saturation overlay, exhaustion underlay, held-food hunger/saturation/health previews, embedded food tooltip, F3 food_stats, and /appleskin config screen.",
   "mods": [
     "appleskin"
   ],
@@ -27,13 +27,15 @@
     "Command failed (result=0): /gamerule spawn_wandering_traders false",
     "Command failed (result=0): /gamerule spawn_patrols false",
     "Command failed (result=0): /gamerule immediate_respawn true",
+    "Command failed (result=0): /gamerule natural_health_regeneration",
     "Command failed (result=0): /time set 6000",
     "Command failed (result=0): /difficulty normal",
     "Command failed (result=0): /clear @p",
     "Command failed (result=0): /effect clear @p",
     "Command failed (result=0): /kill @e[type=!minecraft:player]",
-    "Command failed (result=0): fill -16 63 -16 16 63 16 minecraft:smooth_stone",
-    "Command failed (result=0): fill -16 64 -16 16 76 16 minecraft:air"
+    "Command failed (result=0): /kill @e[tag=as_horse]",
+    "Command failed (result=0): fill -24 63 -24 24 63 24 minecraft:smooth_stone",
+    "Command failed (result=0): fill -24 64 -24 24 76 24 minecraft:air"
   ],
   "seed": "0x6D6172726F77",
   "seed_u64": 120265299357559,
@@ -60,7 +62,7 @@
     "pauseOnLostFocus": false
   },
   "world": {
-    "name": "appleskin_e2e_uw",
+    "name": "appleskin_parity_uw",
     "preset": "superflat",
     "mode": "survival",
     "cheats": true,
@@ -153,6 +155,14 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/gamerule natural_health_regeneration true"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/time set 6000"
       }
     },
@@ -193,6 +203,14 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/effect clear @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/kill @e[type=!minecraft:player]"
       }
     },
@@ -202,14 +220,14 @@
       "body": {
         "type": "fill_blocks",
         "min": [
-          -16,
+          -24,
           63,
-          -16
+          -24
         ],
         "max": [
-          16,
+          24,
           63,
-          16
+          24
         ],
         "id": "minecraft:smooth_stone"
       }
@@ -220,14 +238,14 @@
       "body": {
         "type": "fill_blocks",
         "min": [
-          -16,
+          -24,
           64,
-          -16
+          -24
         ],
         "max": [
-          16,
+          24,
           76,
-          16
+          24
         ],
         "id": "minecraft:air"
       }
@@ -245,6 +263,78 @@
         "yaw": 0,
         "pitch": 25,
         "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.0 with minecraft:cooked_beef 4"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.1 with minecraft:golden_carrot 4"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.2 with minecraft:golden_apple 4"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.3 with minecraft:rotten_flesh 4"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.4 with minecraft:apple 4"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.5 with minecraft:stick[minecraft:food={nutrition:6,saturation:4.0},minecraft:consumable={},minecraft:custom_name=\"Edible Stick\"] 1"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.6 with minecraft:stick[minecraft:food={nutrition:30,saturation:0.0},minecraft:consumable={},minecraft:custom_name=\"Mega Stick\"] 1"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/item replace entity @p hotbar.7 with minecraft:bread 2"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
       }
     },
     {
@@ -267,7 +357,7 @@
       "type": "wait_state",
       "field": "client.ready",
       "value": true,
-      "timeout_ms": 15000,
+      "timeout_ms": 20000,
       "poll_ms": 50
     },
     {
@@ -289,14 +379,52 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 10
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/effect clear @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/effect give @p minecraft:hunger 1 99 true"
       }
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 8
+        "ticks": 5
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/effect clear @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
       }
     },
     {
@@ -304,13 +432,231 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "11_survival_sat20_3440x1440.png"
+      "save": "uw_01_sat_and_exh_3440x1440.png"
     },
     {
       "type": "pixel_sanity",
-      "file": "11_survival_sat20_3440x1440.png",
+      "file": "uw_01_sat_and_exh_3440x1440.png",
       "max_checker_edges": 0,
       "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "F3",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "uw_04_f3_3440x1440.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "F3",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/effect give @p minecraft:hunger 10 199 true"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 55
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 55
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/effect clear @p"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/damage @p 10 minecraft:generic"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 20
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "uw_02_hold_steak_3440x1440.png"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "uw_02_hold_steak_3440x1440.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyE",
+        "action": "tap"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.inventory.InventoryScreen",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 501,
+        "y": 307,
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "uw_03_tooltip_steak_3440x1440.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
     },
     {
       "method": "POST",
@@ -377,7 +723,24 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 6
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 10,
+        "y": 10,
+        "space": "gui"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
       }
     },
     {
@@ -385,7 +748,7 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "12_config_3440x1440.png"
+      "save": "uw_05_config_3440x1440.png"
     },
     {
       "method": "POST",
@@ -402,6 +765,65 @@
       "value": null,
       "timeout_ms": 5000,
       "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/damage @p 7 minecraft:generic"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 20
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 8
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "select_hotbar",
+        "slot": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "uw_06_low_hp_shake_3440x1440.png"
     }
   ],
   "assertions": [

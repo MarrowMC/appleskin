@@ -28,7 +28,7 @@ pub const F32_MIN_NORMAL_BITS: u32 = 0x0080_0000u32
 pub const MAX_EXHAUSTION_NEXT_UP_BITS: u32 = 0x4080_0001u32
 
 /// Maximum consume-effect entries stored inline inside `ConsumableFood`.
-pub const MAX_CONSUME_EFFECTS: u64 = 16u64
+pub const MAX_CONSUME_EFFECTS: u64 = 32u64
 
 /// Canonical `minecraft:regeneration` identifier.
 pub const EFFECT_REGENERATION_ID: str = "minecraft:regeneration"
@@ -38,6 +38,10 @@ pub const EFFECT_POISON_ID: str = "minecraft:poison"
 pub const EFFECT_WITHER_ID: str = "minecraft:wither"
 /// Canonical `minecraft:hunger` identifier.
 pub const EFFECT_HUNGER_ID: str = "minecraft:hunger"
+/// Canonical `GameRules.NATURAL_HEALTH_REGENERATION` registry identifier.
+pub const GAME_RULE_NATURAL_HEALTH_REGEN: str = "minecraft:natural_health_regeneration"
+/// Vanilla player inventory slot index for the off-hand stack.
+pub const PLAYER_OFFHAND_SLOT: u16 = 40u16
 
 /// Status effect category matching `net.minecraft.world.effect.MobEffectCategory`.
 @derive(Copy, Eq)
@@ -116,12 +120,14 @@ pub struct ConsumableFood {
     pub food: FoodProperties
     /// Consume duration in seconds (`Consumable.consumeSeconds`, default `1.6`).
     pub consume_seconds: f32
+    /// `true` when `minecraft:tooltip_display` has `hide_tooltip = true`.
+    pub hide_tooltip: bool
     /// `true` if any `ApplyStatusEffectsConsumeEffect` (even past `MAX_CONSUME_EFFECTS`) is harmful.
     pub has_harmful_effect: bool
     /// Number of valid entries in `effects` (`0..=MAX_CONSUME_EFFECTS`).
     pub effect_count: u8
     /// Inline status effects from `ApplyStatusEffectsConsumeEffect` entries.
-    pub effects: [ConsumeStatusEffect; 16]
+    pub effects: [ConsumeStatusEffect; 32]
 }
 
 /// Creates a `ConsumableFood` with no consume status effects.
@@ -132,9 +138,10 @@ pub fn ConsumableFood.simple(food: FoodProperties) -> ConsumableFood {
         has_consumable: true
         food
         consume_seconds: 1.6f32
+        hide_tooltip: false
         has_harmful_effect: false
         effect_count: 0u8
-        effects: [consume_status_effect_empty(); 16]
+        effects: [consume_status_effect_empty(); 32]
     }
 }
 
@@ -454,4 +461,222 @@ pub fn select_held_food(
         }
     }
     .None
+}
+
+/// Returns the canonical `xxh64` hash of `minecraft:natural_health_regeneration`.
+@budget(max_heap_allocs: 0)
+pub fn game_rule_natural_regen_hash() -> u64 {
+    prim.id_hash_full(GAME_RULE_NATURAL_HEALTH_REGEN)
+}
+
+/// Converts a Marrow SDK `EFFECT_CAT_*` byte into `EffectCategory`.
+@budget(max_heap_allocs: 0)
+pub fn effect_category_from_sdk(cat: u8) -> EffectCategory {
+    if cat == marrow.EFFECT_CAT_BENEFICIAL {
+        .Beneficial
+    } else if cat == marrow.EFFECT_CAT_HARMFUL {
+        .Harmful
+    } else {
+        .Neutral
+    }
+}
+
+/// Converts a Marrow SDK `ItemFoodInfo` and `ItemConsumeEffect` slice into a `ConsumableFood`.
+@budget(max_heap_allocs: 0)
+pub fn consumable_food_from_sdk(
+    info: marrow.ItemFoodInfo,
+    effects: [marrow.ItemConsumeEffect],
+) -> ConsumableFood {
+    let fp: FoodProperties = FoodProperties {
+        nutrition: info.nutrition
+        saturation: if std.f32.is_finite(info.saturation) { info.saturation } else { 0.0f32 }
+        can_always_eat: (info.flags & marrow.FOOD_FLAG_CAN_ALWAYS_EAT) != 0u32
+    }
+    let cf: ConsumableFood = ConsumableFood {
+        has_food: (info.flags & marrow.FOOD_FLAG_HAS_FOOD) != 0u32
+        has_consumable: (info.flags & marrow.FOOD_FLAG_HAS_CONSUMABLE) != 0u32
+        food: fp
+        consume_seconds: if std.f32.is_finite(info.consume_seconds) && info.consume_seconds >= 0.0f32 {
+            info.consume_seconds
+        } else {
+            1.6f32
+        }
+        hide_tooltip: (info.flags & marrow.FOOD_FLAG_HIDE_TOOLTIP) != 0u32
+        has_harmful_effect: (info.flags & marrow.FOOD_FLAG_HAS_HARMFUL_EFFECT) != 0u32
+        effect_count: 0u8
+        effects: [consume_status_effect_empty(); 32]
+    }
+    let i: u64 = 0u64
+    while i < effects.len() {
+        let e: marrow.ItemConsumeEffect = effects[i]
+        cf.push_effect(ConsumeStatusEffect {
+            effect_hash: e.effect_hash
+            amplifier: e.amplifier
+            duration_ticks: e.duration_ticks
+            category: effect_category_from_sdk(e.category)
+            probability: clamp01_finite(e.probability)
+            group_index: e.group_index
+        })
+        i += 1u64
+    }
+    cf
+}
+
+/// Queries live `minecraft:food` and `minecraft:consumable` components for `(item_hash, meta_id)`
+/// via `marrow.WorldRead`. Returns `.None` unless the stack carries both components.
+/// Works identically for vanilla, modded, and component-patched items (zero hardcoded table).
+pub fn query_stack_food(item_hash: u64, meta_id: u32) -> Option<QueriedFoodResult> needs { marrow.WorldRead } {
+    if item_hash == 0u64 {
+        return .None
+    }
+    let .Some(info) = marrow.WorldRead.item_food(item_hash, meta_id) else {
+        return .None
+    }
+    let has_both: bool = (info.flags & marrow.FOOD_FLAG_HAS_FOOD) != 0u32
+        && (info.flags & marrow.FOOD_FLAG_HAS_CONSUMABLE) != 0u32
+    if !has_both {
+        return .None
+    }
+    let raw_effs: [marrow.ItemConsumeEffect; 32] = [marrow.item_consume_effect_empty(); 32]
+    let eff_n: u64 = if info.effect_count > 0u32 {
+        let got: u32 = marrow.WorldRead.item_consume_effects(item_hash, meta_id, mut raw_effs)
+        if got.to_u64() < raw_effs.len() { got.to_u64() } else { raw_effs.len() }
+    } else {
+        0u64
+    }
+    let cf: ConsumableFood = consumable_food_from_sdk(info, raw_effs[0u64..eff_n])
+    .Some(QueriedFoodResult {
+        item_hash
+        meta_id
+        default_food: cf.food
+        modified_food: cf.food
+        consumable: cf
+    })
+}
+
+/// Extracts `(item_hash, meta_id)` from a live mirrored `marrow.StackHandle`,
+/// returning `(0, 0)` when the stack is empty.
+@budget(max_heap_allocs: 0)
+pub fn stack_identity(stack: marrow.StackHandle) -> (u64, u32) {
+    if marrow.stack_handle_is_empty(stack) {
+        (0u64, 0u32)
+    } else {
+        (stack.key.bits, (stack.aux_val & 0xFFFF_FFFFu64).to_u32())
+    }
+}
+
+/// Per-tick cache of the local player's active held food (main hand or off-hand),
+/// matching upstream `HUDOverlayHandler.HeldFoodCache` while also invalidating
+/// immediately when either hand's `(item_hash, meta_id)`, hunger, or config changes.
+@derive(Copy, Eq)
+pub struct HeldFoodCache {
+    /// Whether `result` reflects a valid cached lookup.
+    pub valid: bool
+    /// `Hud.getGuiTicks()` at the time of the cached lookup.
+    pub last_gui_tick: i32
+    /// Cached main-hand item hash.
+    pub main_hash: u64
+    /// Cached main-hand `meta_id`.
+    pub main_meta: u32
+    /// Cached off-hand item hash.
+    pub off_hash: u64
+    /// Cached off-hand `meta_id`.
+    pub off_meta: u32
+    /// Cached player hunger level.
+    pub food_level: i32
+    /// Cached player invulnerability flag.
+    pub invulnerable: bool
+    /// Cached `showFoodValuesHudOverlayWhenOffhand` toggle.
+    pub allow_offhand: bool
+    /// Cached selected consumable food, or `.None`.
+    pub result: Option<QueriedFoodResult>
+}
+
+/// Returns an empty `HeldFoodCache`.
+@budget(max_heap_allocs: 0)
+pub fn HeldFoodCache.new() -> HeldFoodCache {
+    HeldFoodCache {
+        valid: false
+        last_gui_tick: 0i32
+        main_hash: 0u64
+        main_meta: 0u32
+        off_hash: 0u64
+        off_meta: 0u32
+        food_level: -1i32
+        invulnerable: false
+        allow_offhand: true
+        result: .None
+    }
+}
+
+/// Clears the cached held-food lookup.
+@budget(max_heap_allocs: 0)
+pub fn HeldFoodCache.reset(mut hc: HeldFoodCache) {
+    hc.valid = false
+    hc.result = .None
+}
+
+/// Resolves the local player's consumable held food (main hand first, then off-hand
+/// when `allow_offhand` is `true`), honoring `WorldRead.player_can_eat` (including
+/// `Abilities.invulnerable`, `canAlwaysEat`, `food < 20`, and always-eat effects).
+pub fn resolve_held_food(
+    mut cache: HeldFoodCache,
+    gui_tick: i32,
+    food_level: i32,
+    invulnerable: bool,
+    allow_offhand: bool,
+) -> Option<QueriedFoodResult> needs { marrow.WorldRead } {
+    let sel: u32 = marrow.WorldRead.player_selected_slot(marrow.LOCAL_PLAYER_ID.to_u64())
+    let main_slot: u16 = if sel <= marrow.PLAYER_MAX_HOTBAR_SLOT { sel.to_u16() } else { 0u16 }
+    let (mh, mm): (u64, u32) = stack_identity(marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, main_slot))
+    let (oh, om): (u64, u32) = if allow_offhand {
+        stack_identity(marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, PLAYER_OFFHAND_SLOT))
+    } else {
+        (0u64, 0u32)
+    }
+
+    if cache.valid
+        && cache.last_gui_tick == gui_tick
+        && cache.main_hash == mh
+        && cache.main_meta == mm
+        && cache.off_hash == oh
+        && cache.off_meta == om
+        && cache.food_level == food_level
+        && cache.invulnerable == invulnerable
+        && cache.allow_offhand == allow_offhand
+    {
+        return cache.result
+    }
+
+    let chosen: Option<QueriedFoodResult> = .None
+    if mh != 0u64 {
+        if query_stack_food(mh, mm) is .Some(q) {
+            let can_eat: bool = marrow.WorldRead.player_can_eat(marrow.LOCAL_PLAYER_ID, q.modified_food.can_always_eat)
+                || can_consume(food_level, invulnerable, q.modified_food)
+            if can_eat {
+                chosen = .Some(q)
+            }
+        }
+    }
+    if chosen is .None && allow_offhand && oh != 0u64 {
+        if query_stack_food(oh, om) is .Some(q) {
+            let can_eat: bool = marrow.WorldRead.player_can_eat(marrow.LOCAL_PLAYER_ID, q.modified_food.can_always_eat)
+                || can_consume(food_level, invulnerable, q.modified_food)
+            if can_eat {
+                chosen = .Some(q)
+            }
+        }
+    }
+
+    cache.valid = true
+    cache.last_gui_tick = gui_tick
+    cache.main_hash = mh
+    cache.main_meta = mm
+    cache.off_hash = oh
+    cache.off_meta = om
+    cache.food_level = food_level
+    cache.invulnerable = invulnerable
+    cache.allow_offhand = allow_offhand
+    cache.result = chosen
+    chosen
 }

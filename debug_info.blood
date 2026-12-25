@@ -115,3 +115,94 @@ pub fn build_debug_food_facts(food_level: i32, saturation: f32, exhaustion: f32)
         exhaustion: exh
     }
 }
+
+/// Returns the canonical `xxh64` hash of `appleskin:food_stats`.
+@budget(max_heap_allocs: 0)
+pub fn debug_entry_hash() -> u64 {
+    prim.id_hash_full(DEBUG_ENTRY_ID)
+}
+
+/// Change-tracking cache for `BuiltInClientRegistries.DEBUG_SCREEN_ENTRY` (`appleskin:food_stats`).
+@derive(Copy, Eq)
+pub struct DebugFactCache {
+    /// `true` once `Ui.debug_register_entry` returned `true` in this session.
+    pub registered: bool
+    /// `true` when non-empty facts are currently published to the host.
+    pub has_pushed: bool
+    /// Last published hunger level.
+    pub last_food: i32
+    /// Bit pattern of last published saturation level.
+    pub last_sat_bits: u32
+    /// Bit pattern of last published exhaustion level.
+    pub last_exh_bits: u32
+}
+
+/// Returns an unregistered, empty `DebugFactCache`.
+@budget(max_heap_allocs: 0)
+pub fn DebugFactCache.new() -> DebugFactCache {
+    DebugFactCache {
+        registered: false
+        has_pushed: false
+        last_food: -1i32
+        last_sat_bits: 0u32
+        last_exh_bits: 0u32
+    }
+}
+
+/// Resets `dc` on world load/disconnect so registration and facts refresh cleanly.
+@budget(max_heap_allocs: 0)
+pub fn DebugFactCache.reset(mut dc: DebugFactCache) {
+    dc.registered = false
+    dc.has_pushed = false
+    dc.last_food = -1i32
+    dc.last_sat_bits = 0u32
+    dc.last_exh_bits = 0u32
+}
+
+/// Ensures `appleskin:food_stats` is registered and publishes `Hunger`, `Saturation`,
+/// and `Exhaustion` facts whenever any value changes (or clears them when `sample` is `.None`).
+pub fn sync_debug_food_facts(
+    mut cache: DebugFactCache,
+    sample: Option<(i32, f32, f32)>,
+) needs { marrow.Ui } {
+    if !cache.registered {
+        let ok: bool = marrow.Ui.debug_register_entry(
+            DEBUG_ENTRY_ID,
+            DEBUG_GROUP_TITLE,
+            marrow.DEBUG_ENTRY_FLAG_DEFAULT_IN_OVERLAY,
+        )
+        if !ok {
+            return
+        }
+        cache.registered = true
+        cache.has_pushed = false
+    }
+
+    let eh: u64 = debug_entry_hash()
+    let .Some((food_level, sat_raw, exh_raw)) = sample else {
+        if cache.has_pushed {
+            let _c: bool = marrow.Ui.debug_clear(eh)
+            cache.has_pushed = false
+        }
+        return
+    }
+
+    let sat: f32 = if std.f32.is_finite(sat_raw) && sat_raw != 0.0f32 { sat_raw } else { 0.0f32 }
+    let exh: f32 = if std.f32.is_finite(exh_raw) && exh_raw != 0.0f32 { exh_raw } else { 0.0f32 }
+    let sb: u32 = sat.to_bits()
+    let eb: u32 = exh.to_bits()
+    if cache.has_pushed && cache.last_food == food_level && cache.last_sat_bits == sb && cache.last_exh_bits == eb {
+        return
+    }
+
+    let facts: DebugFoodFacts = build_debug_food_facts(food_level, sat, exh)
+    let ok1: bool = marrow.Ui.debug_set_fact(eh, DEBUG_FACT_HUNGER, facts.hunger)
+    let ok2: bool = marrow.Ui.debug_set_fact(eh, DEBUG_FACT_SATURATION, facts.saturation)
+    let ok3: bool = marrow.Ui.debug_set_fact(eh, DEBUG_FACT_EXHAUSTION, facts.exhaustion)
+    if ok1 && ok2 && ok3 {
+        cache.has_pushed = true
+        cache.last_food = food_level
+        cache.last_sat_bits = sb
+        cache.last_exh_bits = eb
+    }
+}

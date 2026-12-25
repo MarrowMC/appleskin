@@ -1,33 +1,35 @@
 # AppleSkin (Unofficial Marrow Port)
 
+![AppleSkin running on standalone vanilla Minecraft 26.4.1 with Marrow](docs/cover.webp)
+
 Unofficial, clean-room [Marrow](https://marrowmc.com) port of [AppleSkin](https://github.com/squeek502/AppleSkin) (`3.0.10`, `26.4-fabric`, commit `8898bc3df4c1df562e1ac0cabad95ec781884a73`) written in Blood for standalone vanilla Minecraft `26.4.1`.
 
 > **Unofficial port:** Not made by, endorsed by, or affiliated with `squeek502`. Original AppleSkin is dedicated to the public domain under the [Unlicense](LICENSE-UPSTREAM). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full provenance.
 
-## Status
+## Features
 
-**In progress (blocked on Marrow core primitives; not yet released as `v0.0.1`).**
+Full 62/62 parity with upstream AppleSkin `3.0.10` (see [PARITY.md](PARITY.md)):
 
-See [PARITY.md](PARITY.md) for the complete feature-by-feature status matrix.
+- **Food value tooltips:** Embedded hunger shank and saturation icon rows inside vanilla item tooltips (plus `Ui.tooltip_show_item` recipe-viewer tooltips). Reads real `minecraft:food`, `minecraft:consumable`, and `minecraft:tooltip_display` data components, so vanilla, modded, and component-patched items all work with zero hardcoded item tables. Includes half-icons, harmful/rotten green shanks, `FoodOutline` variants, negative red saturation icons, `0.75x` `xN` overflow labels, and always-on or Shift-only display.
+- **HUD saturation overlay:** Golden outline over the vanilla hunger bar (full, three-quarter, half, and quarter steps), rendered in `HUD_PHASE_POST_FOOD` behind `PauseScreen` blur, `InventoryScreen`, `ChatScreen`, and toasts. Hidden in Creative, Spectator, F1, and while riding a living mount with a health bar.
+- **HUD exhaustion underlay:** Striped `81x9` exhaustion progress bar rendered in `HUD_PHASE_PRE_FOOD`, strictly behind the vanilla hunger shanks.
+- **Held-food hunger and saturation preview:** Smoothly pulsing preview of hunger and saturation restored by the food in your main hand (or off-hand), honoring `canAlwaysEat`, harmful/rotten effects, and `maxHudOverlayFlashAlpha`.
+- **Estimated health restored preview:** Smoothly pulsing hearts in `HUD_PHASE_POST_HEALTH` computed from exact Minecraft `26.4.1` `FoodData` fast/slow regeneration math plus `minecraft:regeneration` consume effects (such as Golden Apples). Honors `natural_health_regeneration`, hardcore hearts, absorption rows, and exact `Hud.getGuiTicks()` low-health and zero-saturation icon shake.
+- **Server-to-client sync:** Delta-throttled `appleskin:saturation`, `appleskin:exhaustion` (`>= 0.01` delta), and `appleskin:natural_regeneration` S2C packets with strict, fail-closed decoding and graceful client-only fallback when absent on a server.
+- **F3 debug screen entry:** Registers `appleskin:food_stats` (`Food Stats`) in `BuiltInClientRegistries.DEBUG_SCREEN_ENTRY` with live `Hunger`, `Saturation`, and `Exhaustion` facts.
+- **Native config screen and 22 locales:** Edit all 9 options in-game with `/appleskin` (dark-slate `kit_vanilla` 9-slice panel, square checkboxes, notched slider, hover tooltips, `Reset`/`Cancel`/`Done`). Includes all 22 upstream translations.
 
-- **Working live now:**
-  - All 9 upstream client config options persisted in `config/appleskin.bcfg`, with live reload and strict validation.
-  - Native Minecraft-styled in-game config screen (`/appleskin` or `/appleskin config`), plus `/appleskin reload` and `/appleskin reset`.
-  - Server-to-client `SaturationSync` (`appleskin:saturation`) with delta throttling, join/leave/sweep cleanup, and graceful client-only fallback when absent on a server.
-  - Strict, fail-closed S2C decoders for all 3 channels (`appleskin:saturation`, `appleskin:exhaustion`, `appleskin:natural_regeneration`), rejecting wrong lengths, `NaN`, infinity, negative values, out-of-range values, and invalid booleans.
-  - HUD golden saturation overlay rendered from `appleskin:textures/icons.png` (hidden in Creative, Spectator, F1, dead, open screens, and while riding a living vehicle).
-  - All 22 upstream locale files (`assets/appleskin/lang/*.json`) and 3 original PNG textures.
-- **Implemented and unit-tested in Blood, awaiting Marrow core hooks/opcodes before live wiring:**
-  - Food-value tooltips (`tooltip.blood`): awaits `minecraft:food` / `minecraft:consumable` / `minecraft:tooltip_display` reads, vanilla GUI sprite loading, and `ClientTooltipComponent` injection.
-  - HUD exhaustion underlay (`hud.blood`): awaits `FoodData.exhaustionLevel` read and a pre-food HUD render phase so it draws strictly behind vanilla hunger shanks.
-  - HUD held-food hunger, saturation, and estimated-health overlays (`food.blood`, `hud.blood`): awaits food/consumable component reads, vanilla GUI sprites, `Hud.getGuiTicks()` / HUD bar anchors, and `PostFood` / `PostHealth` render phases.
-  - `ExhaustionSync` and `NaturalRegenerationSync` server reads (`sync.blood`): awaits `FoodData.exhaustionLevel` and `GameRules.NATURAL_HEALTH_REGENERATION` reads.
-  - F3 `Food Stats` debug entry (`debug_info.blood`, `appleskin:food_stats`): awaits `BuiltInClientRegistries.DEBUG_SCREEN_ENTRY` support.
-  - Exact `ui48` projection on non-divisible viewports (for example `3440x1440` at `guiScale: 3`).
+## Commands
+
+Client-only (handled locally and never sent to the server):
+
+- `/appleskin` or `/appleskin config`: Open the in-game config screen.
+- `/appleskin reload`: Reload `config/appleskin.bcfg`.
+- `/appleskin reset`: Reset all options to upstream defaults and save.
 
 ## Configuration
 
-Settings live in `<game_dir>/config/appleskin.bcfg` and can be edited in-game with `/appleskin`:
+Settings live in `<game_dir>/config/appleskin.bcfg`:
 
 | Option | Type | Default | Range |
 | --- | --- | --- | --- |
@@ -41,11 +43,11 @@ Settings live in `<game_dir>/config/appleskin.bcfg` and can be edited in-game wi
 | `showVanillaAnimationsOverlay` | `bool` | `true` | `true` / `false` |
 | `maxHudOverlayFlashAlpha` | `f32` | `0.65` | `0.0` to `1.0` |
 
-## Capabilities
+## Capabilities & Requirements
 
-Minimal, least-privilege declaration in `marrow.blood` (no `WorldWrite`, no `Render`, no privileged host caps):
-
-- `WorldRead`, `Input`, `Hud`, `Assets`, `Net`, `Save`
+- **Minecraft:** `26.4.1` (standalone vanilla, no other mod loader)
+- **Marrow:** `v0.3.8+` (built against post-`v0.3.7` `259ac118`, `SDK_SCHEMA_HASH = 0xC445AA1F434E8AB4`, `sdk: "^0.3.7"`)
+- **Capabilities (minimal, no `WorldWrite`, no `Render`, no host caps):** `WorldRead`, `Input`, `Hud`, `Assets`, `Net`, `Save`
 
 ## Development
 
