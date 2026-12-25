@@ -18,14 +18,18 @@ pub struct LiveState {
     pub flash: FlashState
     /// Preallocated vanilla health/food icon offset cache.
     pub offsets: BarOffsets
+    /// Per-tick cache of the local player's consumable held food.
+    pub held_food: HeldFoodCache
     /// Client-side mirror of server-synced saturation, exhaustion, and `naturalRegeneration`.
     pub client_sync: ClientSyncState
     /// Server-side delta-throttled sync tracker (bounded to `MAX_TRACKED_PLAYERS`).
     pub server_sync: ServerSyncTracker
+    /// Change-tracking cache for the F3 `appleskin:food_stats` debug screen entry.
+    pub debug_cache: DebugFactCache
+    /// Reusable encoded command buffer for `Ui.tooltip_add_component`.
+    pub tooltip_cmds: marrow.TooltipCmdBuilder
     /// Session-only in-game config screen state (never persisted).
     pub config_screen: ConfigScreenState
-    /// Monotonic client-side tick counter (used only until core exposes `Hud.getGuiTicks()`).
-    pub client_ticks: i32
 }
 
 /// 8-byte `std.hot` anchor holding a heap-boxed `LiveState`.
@@ -43,10 +47,12 @@ pub fn LiveState.new() -> LiveState {
         config_loaded: false
         flash: FlashState.new()
         offsets: BarOffsets.new()
+        held_food: HeldFoodCache.new()
         client_sync: ClientSyncState.new()
         server_sync: ServerSyncTracker.new()
+        debug_cache: DebugFactCache.new()
+        tooltip_cmds: marrow.tooltip_cmd_builder_new()
         config_screen: ConfigScreenState.new()
-        client_ticks: 0i32
     }
 }
 
@@ -55,10 +61,12 @@ pub fn LiveState.new() -> LiveState {
 pub fn LiveState.reset_session(mut st: LiveState) {
     st.flash.reset()
     st.offsets.reset()
+    st.held_food.reset()
     st.client_sync.reset()
     st.server_sync.reset()
+    st.debug_cache.reset()
+    marrow.tooltip_cmd_clear(mut st.tooltip_cmds)
     st.config_screen.reset()
-    st.client_ticks = 0i32
 }
 
 /// Creates a new `StateAnchor` boxing a fresh `LiveState`.

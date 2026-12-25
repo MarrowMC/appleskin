@@ -1,24 +1,21 @@
 namespace appleskin
 
-// Marrow lifecycle, networking, input, and HUD hook entrypoints for AppleSkin.
+// Marrow lifecycle, networking, input, HUD-phase, tooltip, and config-screen
+// hook entrypoints for AppleSkin (100% parity with upstream 3.0.10 on MC 26.4.1).
 //
-// Core-first note (see `PARITY.md`):
-// Only features backed by real, canonical Marrow SDK primitives on the current
-// snapshot are wired into the live hooks below. Specifically:
-// - Wired live: config load/save/reload (`config/appleskin.bcfg`), native
-//   `/appleskin` config screen, `SaturationSync` S2C server->client sync,
-//   strict S2C decoding for all 3 channels (`saturation`, `exhaustion`,
-//   `natural_regeneration`), flash oscillator, and the HUD saturation overlay
-//   (when `saturation > 0`, using `appleskin:textures/icons.png`).
-// - Implemented & unit-tested, intentionally NOT faked in live hooks pending
-//   Marrow core primitives: exhaustion underlay (needs `PreFood` HUD phase +
-//   `FoodData.exhaustionLevel`), held-food hunger/saturation/health previews
-//   (needs `minecraft:food` + `minecraft:consumable` component reads, vanilla
-//   GUI sprites, `Hud.getGuiTicks()`, and `PostFood`/`PostHealth` phases),
-//   food-value tooltips (needs `ClientTooltipComponent` hook + food components
-//   + vanilla GUI sprites), `ExhaustionSync` / `NaturalRegenerationSync` server
-//   reads (needs `exhaustionLevel` + `GameRules.NATURAL_HEALTH_REGENERATION`),
-//   and F3 `appleskin:food_stats` registration (needs `DEBUG_SCREEN_ENTRY`).
+// - `.HudPhase` (`on_hud_phase`):
+//   - `HUD_PHASE_PRE_FOOD`: exhaustion underlay rendered strictly behind vanilla hunger shanks.
+//   - `HUD_PHASE_POST_FOOD`: golden saturation overlay + flashing held-food hunger and
+//     saturation-restored previews, strictly behind `Screen` blur, `ChatScreen`, and toasts.
+//   - `HUD_PHASE_POST_HEALTH`: flashing estimated-health-restored heart preview.
+// - `.ItemTooltip` (`on_item_tooltip`): embedded `ClientTooltipComponent` food-value
+//   overlay (hunger shanks, outlines, saturation icons, `0.75x` `"xN"` overflow text)
+//   for vanilla, modded, and component-patched foods (including `Ui.tooltip_show_item`).
+// - `.ServerTick` / `.PlayerJoin` / `.PlayerLeave` / `.NetS2c`: delta-throttled S2C sync
+//   for `appleskin:saturation`, `appleskin:exhaustion`, and `appleskin:natural_regeneration`.
+// - `.ClientTick`: flash oscillator, `appleskin:food_stats` F3 `DEBUG_SCREEN_ENTRY`
+//   registration and live fact updates, and deferred `/appleskin` screen open.
+// - `.Hud2d` / `.Input` / `.ClientCommand`: native `kit_vanilla` `/appleskin` config screen.
 
 /// Parsed client-side `/appleskin` command.
 @derive(Copy, Eq)
@@ -59,38 +56,57 @@ pub fn game_mode_shows_food_bar(game_mode: u8) -> bool {
     game_mode == marrow.GAME_MODE_SURVIVAL || game_mode == marrow.GAME_MODE_ADVENTURE
 }
 
-/// Returns `true` when `vitals` indicates the player is currently riding a living
-/// vehicle whose health bar replaces the vanilla hunger bar.
-pub fn is_riding_living_vehicle(vitals: marrow.PlayerVitals) -> bool needs { marrow.WorldRead } {
-    if vitals.vehicle == ai.ENTITY_NULL {
-        return false
+/// Returns `true` when `vitals` carries `PLAYER_FLAG_INVULNERABLE` (`Abilities.invulnerable`).
+@budget(max_heap_allocs: 0)
+pub fn is_player_invulnerable(vitals: marrow.PlayerVitals) -> bool {
+    (vitals.flags & marrow.PLAYER_FLAG_INVULNERABLE) != 0u32
+}
+
+priv fn read_local_exhaustion(cs: ClientSyncState) -> f32 needs { marrow.WorldRead } {
+    let local_exh: f32 = match marrow.WorldRead.player_exhaustion(marrow.LOCAL_PLAYER_ID) {
+        .Some(v) => v,
+        .None => 0.0f32,
     }
-    match marrow.WorldRead.entity_get(vitals.vehicle) {
-        .Some(info) => std.f32.is_finite(info.health) && info.health > 0.0f32,
-        .None => false,
+    cs.effective_exhaustion(local_exh)
+}
+
+priv fn read_server_natural_regen(fallback_dim: i32) -> Option<bool> needs { marrow.WorldRead } {
+    let rh: u64 = game_rule_natural_regen_hash()
+    match marrow.WorldRead.game_rule_bool(0i32, rh) {
+        .Some(v) => .Some(v),
+        .None => if fallback_dim != 0i32 {
+            marrow.WorldRead.game_rule_bool(fallback_dim, rh)
+        } else {
+            .None
+        },
     }
 }
 
-/// Returns `true` when the saturation HUD overlay should draw for the given snapshot.
 @budget(max_heap_allocs: 0)
-pub fn should_draw_saturation_hud(
-    cfg: Config,
-    hud_hidden: bool,
-    pause_open: bool,
-    screen_open: bool,
+priv fn update_bar_offsets_from_phase(
+    mut st: LiveState,
+    ctx: marrow.HudPhaseContext,
     vitals: marrow.PlayerVitals,
-    riding_living_vehicle: bool,
-) -> bool {
-    if !cfg.show_saturation_hud_overlay || hud_hidden || pause_open || screen_open {
-        return false
-    }
-    if !game_mode_shows_food_bar(vitals.game_mode) {
-        return false
-    }
-    if (vitals.flags & marrow.PLAYER_FLAG_DEAD) != 0u32 {
-        return false
-    }
-    !riding_living_vehicle
+) {
+    // Use the exact heart-bar parameters captured from `Hud.extractHearts` in the
+    // same frame when present, so low-health PRNG consumption matches vanilla 1:1.
+    let has_ctx_hp: bool = std.f32.is_finite(ctx.max_health) && ctx.max_health > 0.0f32
+    let hp: f32 = if has_ctx_hp { ctx.health.to_f32() } else { vitals.health }
+    let max_hp: f32 = if has_ctx_hp { ctx.max_health } else { vitals.max_health }
+    let abs_hp: f32 = if has_ctx_hp { ctx.absorption.to_f32() } else { vitals.absorption }
+    let disp_hp: i32 = if has_ctx_hp { ctx.display_health } else { 0i32 }
+    // Pass `vitals.saturation` (the exact float vanilla `Hud.extractFood` reads for
+    // its `<= 0.0F` shake check) so jitter never desyncs while a sync packet is in flight.
+    st.offsets.generate(
+        ctx.gui_ticks,
+        hp,
+        disp_hp,
+        max_hp,
+        abs_hp,
+        vitals.food.to_i32(),
+        vitals.saturation,
+        st.config.show_vanilla_animations_overlay,
+    )
 }
 
 /// One-time initialization hook (`.Init`). Safe on both client and dedicated server.
@@ -126,6 +142,7 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
     sl[0u64].config = load_config()
     sl[0u64].config_loaded = true
+    sl[0u64].held_food.reset()
     sl[0u64].hud_hidden = read_host_flag("hud.hidden")
     sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
 }
@@ -146,8 +163,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
 }
 
 /// Fixed-rate client tick hook (`.ClientTick`).
-@overflow(wrap)
-pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save } {
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Save } {
     let .Some(lease) = claim_state() else {
         return
     }
@@ -157,11 +173,21 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save } {
         sl[0u64].config = load_config()
         sl[0u64].config_loaded = true
     }
-    sl[0u64].client_ticks += 1i32
     sl[0u64].hud_hidden = read_host_flag("hud.hidden")
     sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
     let max_a: f32 = sl[0u64].config.max_hud_overlay_flash_alpha
     sl[0u64].flash.step(max_a)
+
+    // Register and update the native F3 `appleskin:food_stats` debug screen entry.
+    let dbg_sample: Option<(i32, f32, f32)> = match marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) {
+        .Some(v) => {
+            let sat: f32 = sl[0u64].client_sync.effective_saturation(v.saturation)
+            let exh: f32 = read_local_exhaustion(sl[0u64].client_sync)
+            .Some((v.food.to_i32(), sat, exh))
+        },
+        .None => .None,
+    }
+    sync_debug_food_facts(mut sl[0u64].debug_cache, dbg_sample)
 
     // Complete a deferred `/appleskin` screen open once ChatScreen closes.
     if sl[0u64].config_screen.pending_open {
@@ -199,8 +225,8 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Save } {
 }
 
 /// Fixed-rate server tick hook (`.ServerTick`).
-/// Syncs per-player saturation deltas to connected clients (vanilla only syncs when
-/// saturation hits zero or alongside a health/food packet).
+/// Syncs per-player saturation and exhaustion deltas plus `natural_health_regeneration`
+/// gamerule changes to connected clients, matching upstream `SyncHandler`.
 pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     let .Some(lease) = try_claim_state() else {
         return
@@ -211,24 +237,35 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     let count: u32 = marrow.WorldRead.player_list(mut players)
     let n: u64 = if count.to_u64() < players.len() { count.to_u64() } else { players.len() }
 
+    let fallback_dim: i32 = 0i32
     sl[0u64].server_sync.begin_sweep()
     let i: u64 = 0u64
     while i < n {
         let pid: u32 = players[i]
         if pid != 0u32 {
+            if i == 0u64 {
+                fallback_dim = marrow.WorldRead.player_dim(pid)
+            }
+            let uuid: Option<(u64, u64)> = marrow.WorldRead.player_uuid(pid)
+            let key: PlayerSyncKey = player_sync_key(pid, uuid)
             if marrow.WorldRead.player_vitals(pid) is .Some(v) {
-                let uuid: Option<(u64, u64)> = marrow.WorldRead.player_uuid(pid)
-                let key: PlayerSyncKey = player_sync_key(pid, uuid)
-                let _sent: bool = sync_player_saturation(mut sl[0u64].server_sync, pid, key, v.saturation)
+                let _s: bool = sync_player_saturation(mut sl[0u64].server_sync, pid, key, v.saturation)
+            }
+            if marrow.WorldRead.player_exhaustion(pid) is .Some(exh) {
+                let _e: bool = sync_player_exhaustion(mut sl[0u64].server_sync, pid, key, exh)
             }
         }
         i += 1u64
     }
     sl[0u64].server_sync.end_sweep()
+
+    if read_server_natural_regen(fallback_dim) is .Some(cur_regen) {
+        let _r: u32 = sync_natural_regeneration(mut sl[0u64].server_sync, players[0u64..n], cur_regen)
+    }
 }
 
 /// Server player-join hook (`.PlayerJoin`). Clears cached deltas and sends
-/// `NaturalRegenerationSync(false)` when `natural_regeneration` is `false`.
+/// `NaturalRegenerationSync(false)` when `natural_health_regeneration` is `false`.
 pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     let .Some(lease) = try_claim_state() else {
         return
@@ -239,8 +276,12 @@ pub fn on_player_join() needs { marrow.Core, marrow.WorldRead, marrow.Net } {
     if pid == 0u32 {
         return
     }
-    let key: PlayerSyncKey = player_sync_key(pid, marrow.WorldRead.player_uuid(pid))
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let dim: i32 = marrow.WorldRead.player_dim(pid)
+    if read_server_natural_regen(dim) is .Some(cur_regen) {
+        sl[0u64].server_sync.natural_regeneration = cur_regen
+    }
+    let key: PlayerSyncKey = player_sync_key(pid, marrow.WorldRead.player_uuid(pid))
     if sl[0u64].server_sync.on_player_join(pid, key) {
         let payload: [u8; 1] = encode_natural_regen_sync(false)
         let _ok: bool = marrow.Net.send_player(pid, channel_natural_regen_hash(), payload)
@@ -275,7 +316,7 @@ pub fn on_net_s2c() needs { marrow.Core, marrow.Net } {
 
 /// Client command hook (`.ClientCommand`). Handles `/appleskin [config|reload|reset]`
 /// locally without sending it to the server.
-pub fn on_client_command() needs { marrow.Core, marrow.Save } {
+pub fn on_client_command() needs { marrow.Core, marrow.Save, marrow.Ui } {
     let cmd: ClientCommand = parse_client_command(marrow.Core.command_text())
     if cmd == ClientCommand.Ignore {
         return
@@ -299,18 +340,22 @@ pub fn on_client_command() needs { marrow.Core, marrow.Save } {
         .ReloadConfig => {
             sl[0u64].config = load_config()
             sl[0u64].config_loaded = true
+            sl[0u64].held_food.reset()
             if sl[0u64].config_screen.open {
                 sl[0u64].config_screen.draft = sl[0u64].config
             }
+            let _m: bool = marrow.Ui.add_client_message("[AppleSkin] Reloaded config.", marrow.CLIENT_MSG_SYSTEM)
         },
         .ResetConfig => {
             let d: Config = Config.defaults()
             sl[0u64].config = d
             sl[0u64].config_loaded = true
+            sl[0u64].held_food.reset()
             save_config(d)
             if sl[0u64].config_screen.open {
                 sl[0u64].config_screen.draft = d
             }
+            let _m: bool = marrow.Ui.add_client_message("[AppleSkin] Reset config to defaults.", marrow.CLIENT_MSG_SYSTEM)
         },
     }
 }
@@ -331,73 +376,227 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
     }
 }
 
-/// Zero-allocation steady-state HUD saturation overlay pass.
-pub fn render_live_saturation_hud(mut st: LiveState) needs { marrow.Ui, marrow.WorldRead } {
-    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
-    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw < 182.0f32 || vh < 40.0f32 {
+/// Renders the `HUD_PHASE_PRE_FOOD` exhaustion underlay strictly behind vanilla hunger shanks.
+pub fn render_phase_pre_food(st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Ui, marrow.WorldRead } {
+    if !st.config.show_food_exhaustion_hud_underlay || ctx.vehicle_max_hearts > 0i32 {
         return
     }
-    let screen_open: bool = marrow.Ui.gui_screen_open()
+    let exh: f32 = read_local_exhaustion(st.client_sync)
+    let _ok: bool = draw_exhaustion_underlay(exh, ctx.x, ctx.y)
+}
+
+/// Renders the `HUD_PHASE_POST_FOOD` saturation overlay and flashing held-food
+/// hunger and saturation-restored previews.
+pub fn render_phase_post_food(mut st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Ui, marrow.WorldRead } {
+    if !should_render_any_overlays(st.config) || ctx.vehicle_max_hearts > 0i32 {
+        return
+    }
     let .Some(vitals) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
         return
     }
-    let riding_living: bool = is_riding_living_vehicle(vitals)
-    if !should_draw_saturation_hud(st.config, st.hud_hidden, st.pause_screen_open, screen_open, vitals, riding_living) {
+    if !game_mode_shows_food_bar(vitals.game_mode) {
         return
     }
+
+    let food_level: i32 = vitals.food.to_i32()
     let sat: f32 = st.client_sync.effective_saturation(vitals.saturation)
-    if !(sat > 0.0f32) {
+    update_bar_offsets_from_phase(mut st, ctx, vitals)
+
+    if st.config.show_saturation_hud_overlay {
+        let _sd: u32 = draw_saturation_overlay(0.0f32, sat, ctx.x, ctx.y, 1.0f32, st.offsets.food)
+    }
+
+    let invuln: bool = is_player_invulnerable(vitals)
+    let allow_off: bool = st.config.show_food_values_hud_overlay_when_offhand
+    let .Some(held) = resolve_held_food(mut st.held_food, ctx.gui_ticks, food_level, invuln, allow_off) else {
+        st.flash.reset()
         return
     }
-    let gui_w: i32 = std.f32.floor(vw).to_i32()
-    let gui_h: i32 = std.f32.floor(vh).to_i32()
-    let anchors: HudBarAnchors = compute_vanilla_hud_anchors(gui_w, gui_h)
-    // When `sat > 0.0`, vanilla `Hud.extractFood` never jitters hunger shanks.
-    st.offsets.generate(
-        st.client_ticks,
-        vitals.health,
-        0i32,
-        vitals.max_health,
-        vitals.absorption,
-        vitals.food.to_i32(),
-        sat,
-        false,
-    )
-    let _drawn: u32 = draw_saturation_overlay(0.0f32, sat, anchors.food_right, anchors.top, 1.0f32, st.offsets.food)
+
+    if st.config.show_food_values_hud_overlay {
+        let food_hunger: i32 = held.modified_food.nutrition
+        let food_sat: f32 = held.modified_food.saturation
+        let rotten: bool = is_rotten(held.consumable)
+        let _hd: u32 = draw_hunger_overlay(food_hunger, food_level, ctx.x, ctx.y, st.flash.alpha, rotten, st.offsets.food)
+
+        if st.config.show_saturation_hud_overlay {
+            let sat_gained: f32 = compute_saturation_gained(food_level, sat, food_hunger, food_sat)
+            if sat_gained > 0.0f32 {
+                let _gd: u32 = draw_saturation_overlay(sat_gained, sat, ctx.x, ctx.y, st.flash.alpha, st.offsets.food)
+            }
+        }
+    }
 }
 
-/// 2D HUD render hook (`.Hud2d`).
-pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.WorldRead, marrow.Save } {
+/// Renders the `HUD_PHASE_POST_HEALTH` flashing estimated-health-restored heart preview.
+pub fn render_phase_post_health(mut st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Ui, marrow.WorldRead } {
+    if !should_render_any_overlays(st.config) {
+        return
+    }
+    let .Some(vitals) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
+        return
+    }
+    if !game_mode_shows_food_bar(vitals.game_mode) {
+        return
+    }
+
+    let food_level: i32 = vitals.food.to_i32()
+    let invuln: bool = is_player_invulnerable(vitals)
+    let allow_off: bool = st.config.show_food_values_hud_overlay_when_offhand
+    let .Some(held) = resolve_held_food(mut st.held_food, ctx.gui_ticks, food_level, invuln, allow_off) else {
+        st.flash.reset()
+        return
+    }
+
+    if !st.config.show_food_health_hud_overlay {
+        return
+    }
+
+    update_bar_offsets_from_phase(mut st, ctx, vitals)
+
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let wi_opt: Option<marrow.WorldInfo> = marrow.WorldRead.world_info(dim)
+    let difficulty: u8 = match wi_opt {
+        .Some(wi) => wi.difficulty,
+        .None => marrow.DIFFICULTY_NORMAL,
+    }
+    let hardcore: bool = (ctx.flags & marrow.HUD_PHASE_FLAG_HARDCORE) != 0u8
+        || (match wi_opt { .Some(wi) => wi.hardcore, .None => false })
+
+    let effects: [marrow.ActiveEffect; 64] = [marrow.active_effect_empty(); 64]
+    let eff_count: u32 = marrow.WorldRead.player_effects(marrow.LOCAL_PLAYER_ID, mut effects)
+    let eff_n: u64 = if eff_count.to_u64() < effects.len() { eff_count.to_u64() } else { effects.len() }
+
+    if !should_show_estimated_health(st.config, st.offsets.health_count, difficulty, food_level, effects[0u64..eff_n]) {
+        return
+    }
+
+    let sat: f32 = st.client_sync.effective_saturation(vitals.saturation)
+    let exh: f32 = read_local_exhaustion(st.client_sync)
+    let inc: f32 = estimate_health_increment(
+        vitals.health,
+        vitals.max_health,
+        food_level,
+        sat,
+        exh,
+        st.client_sync.natural_regeneration,
+        held.modified_food,
+        held.consumable,
+    )
+    let raw_mod: f32 = vitals.health + inc
+    let mod_hp: f32 = if raw_mod < vitals.max_health { raw_mod } else { vitals.max_health }
+    if mod_hp > vitals.health {
+        let hc: u64 = st.offsets.health_count.to_u64()
+        let _d: u32 = draw_health_overlay(
+            vitals.health,
+            mod_hp,
+            hardcore,
+            ctx.x,
+            ctx.y,
+            st.flash.alpha,
+            st.offsets.health.view_of()[0u64..hc],
+        )
+    }
+}
+
+/// Vanilla HUD extraction phase hook (`.HudPhase`).
+/// Replays directly onto Minecraft's `GuiGraphicsExtractor` at the exact HUD stratum.
+pub fn on_hud_phase() needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.hud_phase_context() else {
+        return
+    }
+    if ctx.phase != marrow.HUD_PHASE_PRE_FOOD
+        && ctx.phase != marrow.HUD_PHASE_POST_FOOD
+        && ctx.phase != marrow.HUD_PHASE_POST_HEALTH
+    {
+        return
+    }
     let .Some(lease) = try_claim_state() else {
         return
     }
     defer release_state(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
 
-    if sl[0u64].config_screen.open {
-        // Also handle Escape if delivered on the render frame before `on_input`.
-        if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
-            sl[0u64].config_screen.reset()
-            let _closed: bool = marrow.Ui.close_local_screen()
-            return
-        }
-        let action: ConfigScreenAction = render_config_screen(mut sl[0u64].config_screen)
-        match action {
-            .None => {},
-            .SaveAndClose => {
-                let saved: Config = sanitize_config(sl[0u64].config_screen.draft)
-                sl[0u64].config = saved
-                save_config(saved)
-                sl[0u64].config_screen.reset()
-                let _closed: bool = marrow.Ui.close_local_screen()
-            },
-            .CancelAndClose => {
-                sl[0u64].config_screen.reset()
-                let _closed: bool = marrow.Ui.close_local_screen()
-            },
-        }
+    if ctx.phase == marrow.HUD_PHASE_PRE_FOOD {
+        render_phase_pre_food(sl[0u64], ctx)
+    } else if ctx.phase == marrow.HUD_PHASE_POST_FOOD {
+        render_phase_post_food(mut sl[0u64], ctx)
+    } else if ctx.phase == marrow.HUD_PHASE_POST_HEALTH {
+        render_phase_post_health(mut sl[0u64], ctx)
+    }
+}
+
+/// Vanilla item tooltip hook (`.ItemTooltip`).
+/// Appends the embedded `ClientTooltipComponent` food-value overlay for any
+/// vanilla, modded, or component-patched food stack (including `Ui.tooltip_show_item`).
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.WorldRead } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else {
+        return
+    }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES || ctx.item_hash == 0u64 || ctx.count == 0u32 {
+        return
+    }
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    let is_creative: bool = (ctx.flags & marrow.TOOLTIP_FLAG_CREATIVE) != 0u32
+    let ctx_hide: bool = (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32
+    let shift_down: bool = (ctx.flags & marrow.TOOLTIP_FLAG_SHIFT) != 0u32 || is_shift_down()
+
+    // Fast pre-check before issuing the `item_food` query.
+    if !should_show_tooltip(sl[0u64].config, false, true, is_creative, ctx_hide, shift_down) {
         return
     }
 
-    render_live_saturation_hud(mut sl[0u64])
+    let .Some(q) = query_stack_food(ctx.item_hash, ctx.meta_id) else {
+        return
+    }
+    let hide_tip: bool = ctx_hide || q.consumable.hide_tooltip
+    if !should_show_tooltip(sl[0u64].config, false, is_food(q.consumable), is_creative, hide_tip, shift_down) {
+        return
+    }
+
+    let layout: TooltipLayout = compute_tooltip_layout(q.default_food, q.modified_food, is_rotten(q.consumable))
+    if !layout.should_render() {
+        return
+    }
+    let _tag: u32 = emit_tooltip_component(layout, mut sl[0u64].tooltip_cmds)
+}
+
+/// 2D post-GUI render hook (`.Hud2d`). Renders only the `/appleskin` config screen;
+/// all in-world HUD overlays and underlays render inside `on_hud_phase`.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    let .Some(lease) = try_claim_state() else {
+        return
+    }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+
+    if !sl[0u64].config_screen.open {
+        return
+    }
+    if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        sl[0u64].config_screen.reset()
+        let _closed: bool = marrow.Ui.close_local_screen()
+        return
+    }
+    let action: ConfigScreenAction = render_config_screen(mut sl[0u64].config_screen)
+    match action {
+        .None => {},
+        .SaveAndClose => {
+            let saved: Config = sanitize_config(sl[0u64].config_screen.draft)
+            sl[0u64].config = saved
+            sl[0u64].held_food.reset()
+            save_config(saved)
+            sl[0u64].config_screen.reset()
+            let _closed: bool = marrow.Ui.close_local_screen()
+        },
+        .CancelAndClose => {
+            sl[0u64].config_screen.reset()
+            let _closed: bool = marrow.Ui.close_local_screen()
+        },
+    }
 }

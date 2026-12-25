@@ -10,6 +10,58 @@ priv fn make_survival_vitals(food: u32, sat: f32, hp: f32) -> marrow.PlayerVital
     v
 }
 
+priv fn make_food_phase_ctx(phase: u8, gui_ticks: i32, right: i32, top: i32) -> marrow.HudPhaseContext {
+    let c: marrow.HudPhaseContext = marrow.hud_phase_context_empty(phase)
+    c.gui_width = 640i32
+    c.gui_height = 360i32
+    c.gui_ticks = gui_ticks
+    c.x = right
+    c.y = top
+    c.row_height = 10i32
+    c.health = 20i32
+    c.display_health = 20i32
+    c.max_health = 20.0f32
+    c
+}
+
+priv fn make_food_info(nutrition: i32, saturation: f32, extra_flags: u32) -> marrow.ItemFoodInfo {
+    let fi: marrow.ItemFoodInfo = marrow.item_food_info_empty()
+    fi.flags = marrow.FOOD_FLAG_HAS_FOOD | marrow.FOOD_FLAG_HAS_CONSUMABLE | extra_flags
+    fi.nutrition = nutrition
+    fi.saturation = saturation
+    fi.consume_seconds = 1.6f32
+    fi.animation = marrow.ITEM_USE_ANIM_EAT
+    fi
+}
+
+priv fn make_stack(item_hash: u64, meta_id: u32, count: i64) -> marrow.StackHandle {
+    marrow.StackHandle {
+        key: resource.key_from_bits(item_hash)
+        amount: count
+        aux_val: meta_id.to_u64()
+    }
+}
+
+priv fn make_tooltip_ctx(item_hash: u64, meta_id: u32, flags: u32, kind: u8) -> marrow.TooltipContext {
+    marrow.TooltipContext {
+        item_hash
+        meta_id
+        count: 1u32
+        flags
+        container_id: 0i32
+        slot_index: 36i32
+        slot_x: 100i32
+        slot_y: 100i32
+        slot_w: 16i32
+        slot_h: 16i32
+        mouse_x: 108i32
+        mouse_y: 108i32
+        kind
+        pad0: 0u8
+        pad1: 0u16
+    }
+}
+
 test "sim_config_roundtrip_and_reload" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer {
@@ -55,7 +107,7 @@ test "sim_config_roundtrip_and_reload" {
     }
 }
 
-test "sim_server_to_client_sync_and_malformed_packet_rejection" {
+test "sim_server_to_client_all_three_syncs_and_malformed_rejection" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer {
         provide { marrow.SimHost(sim) } { on_shutdown() }
@@ -64,37 +116,48 @@ test "sim_server_to_client_sync_and_malformed_packet_rejection" {
 
     let _eid: ai.EntityId = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
     marrow.sim_set_player_vitals(sim, 7u32, .Some(make_survival_vitals(20u32, 12.8f32, 20.0f32)))
+    marrow.sim_set_player_exhaustion(sim, 7u32, .Some(2.25f32))
+    marrow.sim_set_game_rule_bool(sim, 0i32, game_rule_natural_regen_hash(), .Some(true))
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.loopback = true
         s.viewport_w = 640i32
         s.viewport_h = 360i32
-        // Local client vitals still show stale 0.0 (vanilla hasn't synced 12.8).
+        // Local client vitals still show stale 0.0 (vanilla has not synced 12.8).
         s.local_player_vitals = .Some(make_survival_vitals(20u32, 0.0f32, 20.0f32))
     })
 
     provide { marrow.SimHost(sim) } {
         on_init()
         on_server_tick()
-        // Second identical tick must NOT resend.
+        // Identical tick must NOT resend saturation, exhaustion, or unchanged natural_regen (true).
         on_server_tick()
     }
 
-    let sent_count: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+    // Small exhaustion delta (< 0.01) stays throttled; >= 0.01 sends; gamerule flip to false sends.
+    marrow.sim_set_player_exhaustion(sim, 7u32, .Some(2.255f32))
+    provide { marrow.SimHost(sim) } { on_server_tick() }
+    let sent_1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
         s.sent.len()
     })
-    assert sent_count == 1u64
+    assert sent_1 == 2u64 // 1 saturation + 1 exhaustion
 
-    // Inject malformed S2C packets alongside the valid 12.8 loopback packet.
+    marrow.sim_set_player_exhaustion(sim, 7u32, .Some(2.50f32))
+    marrow.sim_set_game_rule_bool(sim, 0i32, game_rule_natural_regen_hash(), .Some(false))
+    provide { marrow.SimHost(sim) } { on_server_tick() }
+    let sent_2: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        s.sent.len()
+    })
+    assert sent_2 == 4u64 // +1 exhaustion + 1 natural_regen(false)
+
+    // Inject malformed S2C packets alongside the valid loopback packets.
     let bad_nan: [u8; 4] = [0x7Fu8, 0xC0u8, 0x00u8, 0x00u8]
     let bad_long: [u8; 6] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     let bad_bool: [u8; 1] = [9u8]
-    let good_exh: [u8; 4] = match encode_exhaustion_sync(2.25f32) { .Some(b) => b, .None => [0u8; 4] }
     marrow.sim_push_packet(sim, channel_saturation_hash(), 0u32, bad_nan)
     marrow.sim_push_packet(sim, channel_saturation_hash(), 0u32, bad_long)
-    marrow.sim_push_packet(sim, channel_exhaustion_hash(), 0u32, good_exh)
     marrow.sim_push_packet(sim, channel_natural_regen_hash(), 0u32, bad_bool)
-    marrow.sim_push_packet(sim, channel_natural_regen_hash(), 0u32, encode_natural_regen_sync(false))
 
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_POST_FOOD, 1i32, 411i32, 321i32)))
     provide { marrow.SimHost(sim) } {
         on_net_s2c()
         let .Some(lease) = try_claim_state() else { assert false; return }
@@ -102,22 +165,27 @@ test "sim_server_to_client_sync_and_malformed_packet_rejection" {
         assert sl[0u64].client_sync.has_saturation
         assert sl[0u64].client_sync.saturation == 12.8f32
         assert sl[0u64].client_sync.has_exhaustion
-        assert sl[0u64].client_sync.exhaustion == 2.25f32
+        assert sl[0u64].client_sync.exhaustion == 2.50f32
         assert !sl[0u64].client_sync.natural_regeneration
         assert sl[0u64].client_sync.rejected_packets == 3u64
         release_state(move lease)
 
-        // HUD draws 7 saturation icons (ceil(12.8 / 2) = 7) using synced saturation.
+        // POST_FOOD draws 7 saturation icons (ceil(12.8 / 2) = 7) using synced saturation.
+        on_hud_phase()
+        // on_hud_2d draws 0 sprites when config screen is closed (no duplicate POST_GUI draw).
         on_hud_2d()
     }
 
     let draws: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        assert s.hud_phase_draws.len() == 7u64
+        assert s.hud_phase_draws[0u64].phase == marrow.HUD_PHASE_POST_FOOD
         s.sprite_draws.len()
     })
     assert draws == 7u64
 
-    // Player leave + join clears server cache; world load clears client sync.
+    // Player leave + join clears server cache and immediately sends natural_regen(false).
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.sent.clear()
         s.current_event.player_id = 7u32
     })
     provide { marrow.SimHost(sim) } {
@@ -128,6 +196,7 @@ test "sim_server_to_client_sync_and_malformed_packet_rejection" {
         let .Some(lease) = try_claim_state() else { assert false; return }
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
         assert !sl[0u64].client_sync.has_saturation
+        assert !sl[0u64].client_sync.has_exhaustion
         assert sl[0u64].client_sync.natural_regeneration
         assert sl[0u64].server_sync.active_count() == 0u32
         release_state(move lease)
@@ -135,86 +204,293 @@ test "sim_server_to_client_sync_and_malformed_packet_rejection" {
     let sent_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
         s.sent.len()
     })
-    assert sent_after == 2u64
+    assert sent_after == 3u64 // natural_regen(false) on join + sat + exh on tick
 }
 
-test "sim_saturation_hud_hidden_in_creative_spectator_f1_screen_and_dead" {
+test "sim_hud_phase_pre_food_post_food_and_post_health" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer {
         provide { marrow.SimHost(sim) } { on_shutdown() }
         marrow.sim_close(move sim)
     }
 
+    let h_steak: u64 = prim.id_hash_full("minecraft:cooked_beef")
+    let h_rotten: u64 = prim.id_hash_full("minecraft:rotten_flesh")
+    let h_gapple: u64 = prim.id_hash_full("minecraft:golden_apple")
+    let no_eff: [marrow.ItemConsumeEffect; 0] = []
+    marrow.sim_set_item_food(sim, h_steak, 0u32, make_food_info(8i32, 12.8f32, 0u32), no_eff)
+    let rot_eff: [marrow.ItemConsumeEffect; 1] = [marrow.ItemConsumeEffect {
+        effect_hash: effect_hunger_hash()
+        amplifier: 0u32
+        duration_ticks: 600i32
+        probability: 0.8f32
+        category: marrow.EFFECT_CAT_HARMFUL
+        group_index: 0u8
+        pad: 0u16
+    }]
+    marrow.sim_set_item_food(sim, h_rotten, 0u32, make_food_info(4i32, 0.8f32, marrow.FOOD_FLAG_HAS_HARMFUL_EFFECT), rot_eff)
+    let gap_eff: [marrow.ItemConsumeEffect; 1] = [marrow.ItemConsumeEffect {
+        effect_hash: effect_regeneration_hash()
+        amplifier: 1u32
+        duration_ticks: 100i32
+        probability: 1.0f32
+        category: marrow.EFFECT_CAT_BENEFICIAL
+        group_index: 0u8
+        pad: 0u16
+    }]
+    marrow.sim_set_item_food(sim, h_gapple, 0u32, make_food_info(4i32, 9.6f32, marrow.FOOD_FLAG_CAN_ALWAYS_EAT), gap_eff)
+
+    // Register local player (id 0) with steak in slot 0, golden apple in offhand (slot 40).
+    let _eid: ai.EntityId = marrow.sim_add_player(sim, 0u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_exhaustion(sim, 0u32, .Some(2.0f32))
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.viewport_w = 640i32
-        s.viewport_h = 360i32
-        s.local_player_vitals = .Some(make_survival_vitals(20u32, 5.0f32, 20.0f32))
+        s.local_player_vitals = .Some(make_survival_vitals(14u32, 2.0f32, 10.0f32))
+        s.players[0u64].vitals = .Some(make_survival_vitals(14u32, 2.0f32, 10.0f32))
+        s.players[0u64].inv[0u64] = make_stack(h_steak, 0u32, 4i64)
+        s.players[0u64].inv[40u64] = make_stack(h_gapple, 0u32, 1i64)
+        let wi: marrow.WorldInfo = marrow.world_info_empty()
+        wi.difficulty = marrow.DIFFICULTY_NORMAL
+        s.world_info.push(marrow.SimWorldInfoEntry { dim: 0i32, info: wi })
     })
 
     provide { marrow.SimHost(sim) } {
         on_init()
-        on_hud_2d()
+        // Advance 8 client ticks so flash alpha reaches peak 0.65.
+        let t: u32 = 0u32
+        while t < 8u32 {
+            on_client_tick()
+            t += 1u32
+        }
     }
-    let d_surv: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
-        let n: u64 = s.sprite_draws.len()
-        s.sprite_draws.clear()
-        let v: marrow.PlayerVitals = make_survival_vitals(20u32, 5.0f32, 20.0f32)
-        v.game_mode = marrow.GAME_MODE_CREATIVE
-        s.local_player_vitals = .Some(v)
-        n
-    })
-    assert d_surv == 3u64
 
-    provide { marrow.SimHost(sim) } { on_hud_2d() }
-    let d_cre: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
-        let n: u64 = s.sprite_draws.len()
+    // 1. PRE_FOOD draws 1 exhaustion underlay quad (width 40 at x = 411 - 40 = 371).
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_PRE_FOOD, 8i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 1u64
+        assert s.hud_phase_draws[0u64].phase == marrow.HUD_PHASE_PRE_FOOD
+        assert s.hud_phase_draws[0u64].rect.x == 371.0f32 && s.hud_phase_draws[0u64].rect.w == 40.0f32
+        assert s.hud_phase_draws[0u64].rgba == 0xFFFF_FFBFu32
+        s.hud_phase_draws.clear()
         s.sprite_draws.clear()
-        let v: marrow.PlayerVitals = make_survival_vitals(20u32, 5.0f32, 20.0f32)
-        v.game_mode = marrow.GAME_MODE_SPECTATOR
-        s.local_player_vitals = .Some(v)
-        n
     })
-    assert d_cre == 0u64
 
-    provide { marrow.SimHost(sim) } { on_hud_2d() }
-    let d_spec: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
-        let n: u64 = s.sprite_draws.len()
-        s.sprite_draws.clear()
-        let v: marrow.PlayerVitals = make_survival_vitals(20u32, 5.0f32, 0.0f32)
-        v.flags = marrow.PLAYER_FLAG_DEAD
-        s.local_player_vitals = .Some(v)
-        n
+    // 2. PRE_FOOD and POST_FOOD suppressed when riding a vehicle with health bar.
+    let mounted: marrow.HudPhaseContext = make_food_phase_ctx(marrow.HUD_PHASE_POST_FOOD, 8i32, 411i32, 321i32)
+    mounted.vehicle_max_hearts = 10i32
+    marrow.sim_set_hud_phase_context(sim, .Some(mounted))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    let mounted_pre: marrow.HudPhaseContext = make_food_phase_ctx(marrow.HUD_PHASE_PRE_FOOD, 8i32, 411i32, 321i32)
+    mounted_pre.vehicle_max_hearts = 10i32
+    marrow.sim_set_hud_phase_context(sim, .Some(mounted_pre))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 0u64
     })
-    assert d_spec == 0u64
 
-    provide { marrow.SimHost(sim) } { on_hud_2d() }
-    let d_dead: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
-        let n: u64 = s.sprite_draws.len()
+    // 3. POST_FOOD with steak (food 14->20 = 3 shanks * 2 = 6, cur sat 2.0 = 1, gained sat 2.0->14.8 = bars 1..8 = 7 -> total 14).
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_POST_FOOD, 8i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 14u64
+        s.hud_phase_draws.clear()
         s.sprite_draws.clear()
-        s.local_player_vitals = .Some(make_survival_vitals(20u32, 5.0f32, 20.0f32))
-        s.gui_screen_open = true
-        n
     })
-    assert d_dead == 0u64
 
-    provide { marrow.SimHost(sim) } { on_hud_2d() }
-    let d_scr: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
-        let n: u64 = s.sprite_draws.len()
+    // 4. POST_HEALTH with steak + hardcore flag draws hardcore heart preview;
+    //    when natural_regeneration = false, steak draws 0 hearts, while golden apple draws 4 HP (2 hearts = 4 quads).
+    let hp_ctx: marrow.HudPhaseContext = make_food_phase_ctx(marrow.HUD_PHASE_POST_HEALTH, 8i32, 229i32, 321i32)
+    hp_ctx.health = 10i32
+    hp_ctx.display_health = 10i32
+    hp_ctx.flags = marrow.HUD_PHASE_FLAG_HARDCORE
+    marrow.sim_set_hud_phase_context(sim, .Some(hp_ctx))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 10u64 // 10 -> 20 HP = 5 hearts * 2 (container + full)
+        assert s.hud_phase_draws[0u64].key == heart_sprite_key(true, HeartType.Container)
+        assert s.hud_phase_draws[1u64].key == heart_sprite_key(true, HeartType.Full)
+        s.hud_phase_draws.clear()
         s.sprite_draws.clear()
-        s.gui_screen_open = false
-        s.config.insert("hud.hidden", "1")
-        n
     })
-    assert d_scr == 0u64
+
+    marrow.sim_push_packet(sim, channel_natural_regen_hash(), 0u32, encode_natural_regen_sync(false))
+    provide { marrow.SimHost(sim) } {
+        on_net_s2c()
+        on_hud_phase()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 0u64
+        // Clear main hand so offhand golden apple (Regen II, 100 ticks = 4 HP = 2 hearts) is selected.
+        s.players[0u64].inv[0u64] = marrow.stack_handle_empty()
+    })
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 4u64 // 2 hearts * (container + full)
+        s.hud_phase_draws.clear()
+        // Switch main hand to rotten flesh -> POST_FOOD uses green hunger-effect sprites.
+        s.players[0u64].inv[0u64] = make_stack(h_rotten, 0u32, 1i64)
+    })
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_POST_FOOD, 9i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        // draw[0] is current sat (1 icon), draw[1] is rotten empty bg, draw[2] is rotten full.
+        assert s.hud_phase_draws[1u64].key == food_sprite_key(true, FoodType.Empty)
+        assert s.hud_phase_draws[2u64].key == food_sprite_key(true, FoodType.Full)
+        s.hud_phase_draws.clear()
+        // Creative and Spectator suppress POST_FOOD.
+        let cv: marrow.PlayerVitals = make_survival_vitals(14u32, 5.0f32, 20.0f32)
+        cv.game_mode = marrow.GAME_MODE_CREATIVE
+        s.local_player_vitals = .Some(cv)
+    })
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 0u64
+        let sv: marrow.PlayerVitals = make_survival_vitals(14u32, 5.0f32, 20.0f32)
+        sv.game_mode = marrow.GAME_MODE_SPECTATOR
+        s.local_player_vitals = .Some(sv)
+    })
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 0u64
+    })
+
+    // 5. Unrelated phase (PRE_HUD) is a no-op.
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_PRE_HUD, 9i32, 0i32, 0i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 0u64
+    })
+}
+
+test "sim_item_tooltip_embedded_component_and_shift_and_hide" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let h_steak: u64 = prim.id_hash_full("minecraft:cooked_beef")
+    let h_stick: u64 = prim.id_hash_full("minecraft:stick")
+    let h_food_only: u64 = prim.id_hash_full("test:food_only")
+    let no_eff: [marrow.ItemConsumeEffect; 0] = []
+    marrow.sim_set_item_food(sim, h_steak, 0u32, make_food_info(8i32, 12.8f32, 0u32), no_eff)
+    // Component-patched stick (meta_id = 42): nutrition 30 ("x15"), saturation 0 ("x0").
+    marrow.sim_set_item_food(sim, h_stick, 42u32, make_food_info(30i32, 0.0f32, 0u32), no_eff)
+    // FOOD without CONSUMABLE must NOT be treated as food.
+    let fo: marrow.ItemFoodInfo = marrow.item_food_info_empty()
+    fo.flags = marrow.FOOD_FLAG_HAS_FOOD
+    fo.nutrition = 4i32
+    marrow.sim_set_item_food(sim, h_food_only, 0u32, fo, no_eff)
+
+    provide { marrow.SimHost(sim) } { on_init() }
+
+    // Steak tooltip (also with TOOLTIP_FLAG_SHOW_ITEM for JEI interop).
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, marrow.TOOLTIP_FLAG_SHOW_ITEM, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 1u64
+        assert s.tooltip.components[0u64].width == 49u16
+        assert s.tooltip.components[0u64].height == 20u16
+        assert marrow.validate_tooltip_cmds(s.tooltip.components[0u64].cmds.view_of()) 
+    })
+
+    // Patched stick (meta 42) produces x15 and x0 scaled text commands (3 hunger + 1 text + 1 sat + 1 text = 6 cmds).
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_stick, 42u32, 0u32, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 1u64
+        assert s.tooltip.components[0u64].width == 27u16 // max(9 + 3*6 = 27, 7 + 2*6 = 19)
+        assert marrow.validate_tooltip_cmds(s.tooltip.components[0u64].cmds.view_of()) 
+    })
+
+    // Plain stick (meta 0), food-only, and TOOLTIP_KIND_NAME are ignored.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_stick, 0u32, 0u32, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 0u64
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_food_only, 0u32, 0u32, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 0u64
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, 0u32, marrow.TOOLTIP_KIND_NAME)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 0u64
+        // HIDE_TOOLTIP hides in survival, shown in creative.
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, marrow.TOOLTIP_FLAG_HIDE_TOOLTIP, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 0u64
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, marrow.TOOLTIP_FLAG_HIDE_TOOLTIP | marrow.TOOLTIP_FLAG_CREATIVE, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 1u64
+    })
+
+    // showFoodValuesInTooltipAlways = false -> requires Shift.
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set(CFG_SHOW_FOOD_VALUES_IN_TOOLTIP_ALWAYS, "false")
+        on_config_reload()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, 0u32, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 0u64
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, marrow.TOOLTIP_FLAG_SHIFT, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 1u64
+    })
+}
+
+test "sim_debug_screen_entry_registers_updates_and_clears" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    marrow.sim_set_player_exhaustion(sim, 0u32, .Some(1.35f32))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.local_player_vitals = .Some(make_survival_vitals(17u32, 12.8f32, 20.0f32))
+    })
 
     provide { marrow.SimHost(sim) } {
+        on_init()
         on_client_tick()
-        on_hud_2d()
     }
-    let d_f1: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
-        s.sprite_draws.len()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.debug_entries_reg.len() == 1u64
+        assert s.debug_entries_reg[0u64].entry_id == "appleskin:food_stats"
+        assert s.debug_entries_reg[0u64].group_title == "Food Stats"
+        assert (s.debug_entries_reg[0u64].flags & marrow.DEBUG_ENTRY_FLAG_DEFAULT_IN_OVERLAY) != 0u8
+        assert s.debug_entries_reg[0u64].facts.len() == 3u64
+        assert s.debug_entries_reg[0u64].facts[0u64].label == "Hunger"
+        assert s.debug_entries_reg[0u64].facts[0u64].value == "17"
+        assert s.debug_entries_reg[0u64].facts[1u64].label == "Saturation"
+        assert s.debug_entries_reg[0u64].facts[1u64].value == "12.8"
+        assert s.debug_entries_reg[0u64].facts[2u64].label == "Exhaustion"
+        assert s.debug_entries_reg[0u64].facts[2u64].value == "1.35/4"
+        // Disconnect / no player clears facts.
+        s.local_player_vitals = .None
     })
-    assert d_f1 == 0u64
+    provide { marrow.SimHost(sim) } { on_client_tick() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.debug_entries_reg[0u64].facts.len() == 0u64
+    })
 }
 
 test "sim_config_screen_open_toggle_save_cancel_escape_and_no_ghost" {
@@ -228,7 +504,6 @@ test "sim_config_screen_open_toggle_save_cancel_escape_and_no_ghost" {
         s.viewport_w = 640i32
         s.viewport_h = 360i32
         s.current_command_text = "appleskin"
-        // Simulate ChatScreen still open during command dispatch.
         s.gui_screen_open = true
     })
 
@@ -239,7 +514,6 @@ test "sim_config_screen_open_toggle_save_cancel_escape_and_no_ghost" {
     }
     let cancelled: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
         let c: bool = s.event_cancelled
-        // ChatScreen closes on next tick.
         s.gui_screen_open = false
         c
     })
@@ -253,7 +527,6 @@ test "sim_config_screen_open_toggle_save_cancel_escape_and_no_ghost" {
         release_state(move lease)
     }
 
-    // Toggle showSaturationHudOverlay and click Done -> persists false and closes.
     marrow.sim_click(sim, "appleskin.cfg.showSaturationHudOverlay")
     marrow.sim_click(sim, "appleskin.cfg.done")
     provide { marrow.SimHost(sim) } {
@@ -334,27 +607,7 @@ test "sim_exhaustion_natural_regen_sync_and_flood_bound" {
         assert sync_natural_regeneration(mut tr, players, false) == 2u32
         assert sync_natural_regeneration(mut tr, players, false) == 0u32
         assert sync_natural_regeneration(mut tr, players, true) == 2u32
-
-        // Also test on_player_join sends false when server tracker has natural_regeneration = false.
-        on_init()
-        let .Some(lease) = try_claim_state() else { assert false; return }
-        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
-        sl[0u64].server_sync.natural_regeneration = false
-        release_state(move lease)
     }
-
-    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-        s.sent.clear()
-        s.current_event.player_id = 11u32
-    })
-    provide { marrow.SimHost(sim) } { on_player_join() }
-    let join_sent: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
-        assert s.sent.len() == 1u64
-        assert s.sent[0u64].channel == channel_natural_regen_hash()
-        assert s.sent[0u64].payload.len() == 1u64 && s.sent[0u64].payload[0u64] == 0u8
-        s.sent.len()
-    })
-    assert join_sent == 1u64
 
     // Flood 100 packets on saturation channel: single drain stops at MAX_S2C_DRAIN_PER_CHANNEL (64).
     let pkt: [u8; 4] = match encode_saturation_sync(3.5f32) { .Some(b) => b, .None => [0u8; 4] }
@@ -403,7 +656,6 @@ test "sim_draw_emitters_tooltip_and_key_helpers" {
         assert is_ctrl_down(true)
     }
 
-    // Exercise public API event structs and texture ID helpers.
     let ev: FoodValuesEvent = FoodValuesEvent {
         player_id: 1u32, item_hash: 42u64, meta_id: 0u32, default_food: big, modified_food: big,
     }
@@ -431,7 +683,7 @@ test "sim_config_screen_slider_reset_cancel_and_tooltip_wrap" {
 
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
         s.viewport_w = 320i32
-        s.viewport_h = 180i32 // Small viewport exercises scrollbar path!
+        s.viewport_h = 180i32
         s.current_command_text = "appleskin"
         s.pointer_x = 160.0f32
         s.pointer_y = 60.0f32
@@ -446,7 +698,6 @@ test "sim_config_screen_slider_reset_cancel_and_tooltip_wrap" {
     marrow.sim_click(sim, "appleskin.cfg.cancel")
     provide { marrow.SimHost(sim) } {
         on_hud_2d()
-        // Cancel discarded 0.30 draft.
         assert config_is_default(load_config())
     }
 }
@@ -470,9 +721,15 @@ priv fn budget_probe_hooks_and_emitters(mut st: LiveState) needs { marrow.Core, 
     let _c: bool = is_ctrl_down(false)
     let _d: u32 = draw_saturation_overlay(0.0f32, 12.8f32, 411i32, 321i32, 1.0f32, st.offsets.food)
     let _e: bool = draw_exhaustion_underlay(2.0f32, 411i32, 321i32)
-    render_live_saturation_hud(mut st)
+    let pctx: marrow.HudPhaseContext = make_food_phase_ctx(marrow.HUD_PHASE_PRE_FOOD, 1i32, 411i32, 321i32)
+    render_phase_pre_food(st, pctx)
+    render_phase_post_food(mut st, pctx)
+    render_phase_post_health(mut st, pctx)
+    on_hud_phase()
+    on_item_tooltip()
     on_input()
     on_server_tick()
+    on_net_s2c()
 }
 
 test "sim_hook_wrappers_zero_heap_allocs_over_noop_vtable" {

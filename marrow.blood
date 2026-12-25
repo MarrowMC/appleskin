@@ -5,7 +5,7 @@ Mod {
     name: "AppleSkin (Unofficial Marrow Port)"
     version: "0.0.1"
     side: .Both
-    sdk: "^0.3.6"
+    sdk: "^0.3.7"
     mc: ["26.4.1"]
     license: "Unlicense"
     authors: ["MarrowMC", "squeek502 (upstream)"]
@@ -17,6 +17,8 @@ Mod {
         .ClientTick,
         .ServerTick,
         .Hud2d,
+        .HudPhase,
+        .ItemTooltip,
         .Input,
         .PlayerJoin,
         .PlayerLeave,

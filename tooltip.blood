@@ -418,3 +418,157 @@ pub fn render_tooltip_overlay(layout: TooltipLayout, origin_x: i32, origin_y: i3
     }
     drawn
 }
+
+/// Returns the vanilla Mojangles 1.0x advance width in logical GUI pixels for an
+/// `"xN"` overflow label (every glyph in `{'x', '-', '0'..'9'}` is 5 px + 1 px spacing).
+@budget(max_heap_allocs: 0)
+pub fn measure_overflow_text_px(text: str) -> i32 {
+    if text.len() == 0u64 {
+        return 0i32
+    }
+    let capped: u64 = if text.len() > 128u64 { 128u64 } else { text.len() }
+    (capped * 6u64).to_i32()
+}
+
+/// Encodes `layout` into a `marrow.TooltipCmdBuilder` stream for `Ui.tooltip_add_component`,
+/// matching upstream `TooltipOverlayHandler.onRenderTooltip` relative to `(0, 0)`.
+///
+/// Uses `tooltip_cmd_blit_sprite` for GUI-atlas sprites (`minecraft:hud/food_*` and
+/// `appleskin:tooltip_hunger_outline`), `tooltip_cmd_blit_tex` for the `7x7` saturation
+/// icons in `appleskin:textures/icons.png`, and `tooltip_cmd_text` at `0.75x` scale with
+/// drop shadow for `"xN"` overflow labels.
+pub fn build_tooltip_component_cmds(layout: TooltipLayout, mut b: marrow.TooltipCmdBuilder) -> bool {
+    marrow.tooltip_cmd_clear(mut b)
+    if layout.hunger_bars <= 0i32 {
+        return false
+    }
+    let def_h: i32 = layout.default_food.nutrition
+    let mod_h: i32 = layout.modified_food.nutrition
+    let empty_id: str = food_sprite_id(false, FoodType.Empty)
+    let half_id: str = food_sprite_id(layout.is_rotten, FoodType.Half)
+    let full_id: str = food_sprite_id(layout.is_rotten, FoodType.Full)
+    let opaque: u32 = 0xFFFF_FFFFu32
+    let faint: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, 0.25f32)
+    let faded_sat: u32 = rgba_from_f32(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+
+    let h_bars: i32 = if layout.hunger_bars > TOOLTIP_MAX_ICONS_PER_ROW {
+        TOOLTIP_MAX_ICONS_PER_ROW
+    } else {
+        layout.hunger_bars
+    }
+    let x: i32 = (h_bars - 1i32) * HUD_ICON_SIZE
+    let i: i32 = 0i32
+    while i < h_bars * 2i32 {
+        if !marrow.tooltip_cmd_blit_sprite(mut b, empty_id, x, 0i32, 9u16, 9u16, opaque) {
+            return false
+        }
+        let outline: FoodOutline = FoodOutline.of(mod_h, def_h, i)
+        if outline != FoodOutline.Normal {
+            if !marrow.tooltip_cmd_blit_sprite(mut b, HUNGER_OUTLINE_SPRITE_ID, x, 0i32, 9u16, 9u16, outline.rgba()) {
+                return false
+            }
+        }
+        let def_half: bool = def_h.to_i64() - 1i64 == i.to_i64()
+        let def_id: str = if def_half { half_id } else { full_id }
+        if !marrow.tooltip_cmd_blit_sprite(mut b, def_id, x, 0i32, 9u16, 9u16, faint) {
+            return false
+        }
+        if mod_h > i {
+            let mod_half: bool = mod_h.to_i64() - 1i64 == i.to_i64()
+            let mod_id: str = if mod_half { half_id } else { full_id }
+            if !marrow.tooltip_cmd_blit_sprite(mut b, mod_id, x, 0i32, 9u16, 9u16, opaque) {
+                return false
+            }
+        }
+        x -= HUD_ICON_SIZE
+        i += 2i32
+    }
+
+    if layout.hunger_bars_text.len() > 0u64 {
+        // Upstream translates to (9, 0), scales 0.75, draws at (2, 2) -> (10.5, 1.5);
+        // rounded to integer GUI px (11, 2) for `TT_CMD_TEXT`.
+        if !marrow.tooltip_cmd_text(
+            mut b,
+            HUD_ICON_SIZE + 2i32,
+            2i32,
+            TOOLTIP_OVERFLOW_TEXT_SCALE,
+            TOOLTIP_OVERFLOW_TEXT_RGBA,
+            marrow.TOOLTIP_TEXT_SHADOW,
+            layout.hunger_bars_text,
+        ) {
+            return false
+        }
+    }
+
+    let mod_sat: f32 = layout.modified_food.saturation
+    let abs_sat: f32 = if mod_sat < 0.0f32 { -mod_sat } else { mod_sat }
+    let sat_v: f32 = (if mod_sat >= 0.0f32 { TOOLTIP_SAT_POS_V } else { TOOLTIP_SAT_NEG_V }).to_f32()
+    let s_bars: i32 = if layout.saturation_bars > TOOLTIP_MAX_ICONS_PER_ROW {
+        TOOLTIP_MAX_ICONS_PER_ROW
+    } else if layout.saturation_bars < 0i32 {
+        0i32
+    } else {
+        layout.saturation_bars
+    }
+    let sx: i32 = (s_bars - 1i32) * TOOLTIP_SAT_ICON_SIZE
+    let si: i32 = 0i32
+    while si < s_bars * 2i32 {
+        let si_f: f32 = si.to_f32()
+        let eff: f32 = (abs_sat - si_f) / 2.0f32
+        let tint: u32 = if abs_sat <= si_f { faded_sat } else { opaque }
+        let u: f32 = tooltip_saturation_icon_u(eff).to_f32()
+        if !marrow.tooltip_cmd_blit_tex(
+            mut b,
+            MOD_ICONS_PATH,
+            sx,
+            TOOLTIP_SATURATION_ROW_Y,
+            7u16,
+            7u16,
+            u,
+            sat_v,
+            256u16,
+            256u16,
+            tint,
+        ) {
+            return false
+        }
+        sx -= TOOLTIP_SAT_ICON_SIZE
+        si += 2i32
+    }
+
+    if layout.saturation_bars_text.len() > 0u64 {
+        // Upstream translates to (7, 10), scales 0.75, draws at (2, 1) -> (8.5, 10.75);
+        // rounded to integer GUI px (9, 11) for `TT_CMD_TEXT`.
+        if !marrow.tooltip_cmd_text(
+            mut b,
+            TOOLTIP_SAT_ICON_SIZE + 2i32,
+            TOOLTIP_SATURATION_ROW_Y + 1i32,
+            TOOLTIP_OVERFLOW_TEXT_SCALE,
+            TOOLTIP_OVERFLOW_TEXT_RGBA,
+            marrow.TOOLTIP_TEXT_SHADOW,
+            layout.saturation_bars_text,
+        ) {
+            return false
+        }
+    }
+
+    true
+}
+
+/// Appends `layout` as an embedded `ClientTooltipComponent` during `HOOK_ITEM_TOOLTIP`.
+/// Returns the assigned per-frame `slot_tag` (`>= 1`), or `0` on failure.
+pub fn emit_tooltip_component(layout: TooltipLayout, mut b: marrow.TooltipCmdBuilder) -> u32 needs { marrow.Ui } {
+    if !layout.should_render() {
+        return 0u32
+    }
+    if !build_tooltip_component_cmds(layout, mut b) {
+        return 0u32
+    }
+    let hw: i32 = measure_overflow_text_px(layout.hunger_bars_text)
+    let sw: i32 = measure_overflow_text_px(layout.saturation_bars_text)
+    let raw_w: i32 = layout.width(hw, sw)
+    let max_d: i32 = marrow.TOOLTIP_MAX_COMP_DIM.to_i32()
+    let w: u16 = (if raw_w < 1i32 { 1i32 } else if raw_w > max_d { max_d } else { raw_w }).to_u16()
+    let h: u16 = TOOLTIP_OVERLAY_HEIGHT.to_u16()
+    marrow.Ui.tooltip_add_component(w, h, b.buf.view_of())
+}

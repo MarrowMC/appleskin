@@ -248,10 +248,10 @@ test "food_regen_effect_rotten_and_gamerule" {
     })
     assert near_f32(estimate_regen_effect_health(multi), 7.0f32, 0.0001f32)
 
-    // Rotten flesh: harmful effect (even if pushed past the 16-entry inline cap).
+    // Rotten flesh: harmful effect (even if pushed past the 32-entry inline cap).
     let rotten: ConsumableFood = ConsumableFood.simple(FoodProperties { nutrition: 4i32, saturation: 0.8f32, can_always_eat: false })
     let i: u32 = 0u32
-    while i < 16u32 {
+    while i < 32u32 {
         rotten.push_effect(consume_status_effect_empty())
         i += 1u32
     }
