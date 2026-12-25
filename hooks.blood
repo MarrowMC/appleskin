@@ -15,7 +15,8 @@ namespace appleskin
 //   for `appleskin:saturation`, `appleskin:exhaustion`, and `appleskin:natural_regeneration`.
 // - `.ClientTick`: flash oscillator, `appleskin:food_stats` F3 `DEBUG_SCREEN_ENTRY`
 //   registration and live fact updates, and deferred `/appleskin` screen open.
-// - `.Hud2d` / `.Input` / `.ClientCommand`: native `kit_vanilla` `/appleskin` config screen.
+// - `.Hud2d` / `.Input` / `.ClientCommand` / `.ScreenLifecycle`: native `kit_vanilla`
+//   config screen (opened via `/appleskin` or Mod Menu's Configure button).
 
 /// Parsed client-side `/appleskin` command.
 @derive(Copy, Eq)
@@ -195,11 +196,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow
             sl[0u64].config_screen.pending_open = false
             sl[0u64].config_screen.pending_ticks = 0u8
             if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
-                sl[0u64].config_screen.open = true
-                sl[0u64].config_screen.host_seen_open = false
-                sl[0u64].config_screen.open_grace_ticks = 6u8
-                sl[0u64].config_screen.draft = sl[0u64].config
-                sl[0u64].config_screen.scroll_y = 0.0f32
+                activate_config_screen(mut sl[0u64])
             }
         } else if sl[0u64].config_screen.pending_ticks > 0u8 {
             sl[0u64].config_screen.pending_ticks -= 1u8
@@ -212,7 +209,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow
     if sl[0u64].config_screen.open {
         let host_open: bool = marrow.Ui.gui_screen_open()
         let sid: u32 = marrow.Ui.gui_screen_id()
-        if host_open && (sid == CONFIG_SCREEN_ID.to_u32() || sid == 0u32) && !sl[0u64].pause_screen_open {
+        if host_open && sid == CONFIG_SCREEN_ID.to_u32() {
             sl[0u64].config_screen.host_seen_open = true
         } else if sl[0u64].config_screen.host_seen_open {
             sl[0u64].config_screen.reset()
@@ -360,7 +357,67 @@ pub fn on_client_command() needs { marrow.Core, marrow.Save, marrow.Ui } {
     }
 }
 
-/// Client input hook (`.Input`). Closes the AppleSkin config screen on `Escape`.
+priv fn activate_config_screen(mut st: LiveState) needs { marrow.Save, marrow.Ui } {
+    st.config = load_config()
+    st.config_loaded = true
+    st.config_screen.open = true
+    st.config_screen.pending_open = false
+    st.config_screen.pending_ticks = 0u8
+    st.config_screen.host_seen_open = marrow.Ui.gui_screen_open()
+        && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+    st.config_screen.open_grace_ticks = 6u8
+    st.config_screen.draft = st.config
+    st.config_screen.scroll_y = 0.0f32
+}
+
+/// Client screen lifecycle hook (`.ScreenLifecycle`). Opens the AppleSkin config
+/// screen on `SCREEN_EVENT_OPEN_CONFIG` (for Mod Menu and `Ui.open_mod_config("appleskin")`)
+/// and clears session-only screen state on `SCREEN_EVENT_CLOSE`.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else {
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
+        let target: str = marrow.Core.command_text()
+        let self_hash: u64 = prim.id_hash_full(MOD_ID)
+        let is_self: bool = (target.is_empty() && ev.target_mod_hash == 0u64)
+            || target == MOD_ID
+            || ev.target_mod_hash == self_hash
+        if !is_self {
+            return
+        }
+        let .Some(lease) = claim_state() else {
+            return
+        }
+        defer release_state(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        let in_world: bool = (ev.flags & marrow.SCREEN_EV_IN_WORLD) != 0u32
+        let flags: u32 = if in_world {
+            marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG | marrow.SCREEN_FLAG_PAUSE
+        } else {
+            marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_MENU_BG
+        }
+        if marrow.Ui.open_local_screen_ex(CONFIG_SCREEN_ID, flags) {
+            activate_config_screen(mut sl[0u64])
+        }
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_CLOSE {
+        let .Some(lease) = try_claim_state() else {
+            return
+        }
+        defer release_state(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].config_screen.open
+            && (!marrow.Ui.gui_screen_open() || marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32())
+        {
+            sl[0u64].config_screen.reset()
+        }
+    }
+}
+
+/// Client input hook (`.Input`). Closes the AppleSkin config screen on `Escape`,
+/// cancelling the event so a parent screen (such as Mod Menu) stays open.
 pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
     if !marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
         return
@@ -370,9 +427,13 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
     }
     defer release_state(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
-    if sl[0u64].config_screen.open {
+    if sl[0u64].config_screen.open
+        && marrow.Ui.gui_screen_open()
+        && marrow.Ui.gui_screen_id() == CONFIG_SCREEN_ID.to_u32()
+    {
         sl[0u64].config_screen.reset()
         let _closed: bool = marrow.Ui.close_local_screen()
+        marrow.Core.cancel_event()
     }
 }
 
@@ -578,9 +639,19 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
     if !sl[0u64].config_screen.open {
         return
     }
+    let host_open: bool = marrow.Ui.gui_screen_open()
+    let sid: u32 = marrow.Ui.gui_screen_id()
+    if !host_open || sid != CONFIG_SCREEN_ID.to_u32() {
+        if sl[0u64].config_screen.host_seen_open {
+            sl[0u64].config_screen.reset()
+        }
+        return
+    }
+    sl[0u64].config_screen.host_seen_open = true
     if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
         sl[0u64].config_screen.reset()
         let _closed: bool = marrow.Ui.close_local_screen()
+        marrow.Core.cancel_event()
         return
     }
     let action: ConfigScreenAction = render_config_screen(mut sl[0u64].config_screen)

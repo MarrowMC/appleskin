@@ -2,6 +2,28 @@
 
 All notable changes to this unofficial Marrow port of AppleSkin are documented here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Mod Menu Integration**: Open the AppleSkin config screen directly from Mod Menu's Configure button on both the Title Screen and the Pause Menu, and return cleanly to Mod Menu when you click Done, click Cancel, or press Escape. ([#2](https://github.com/MarrowMC/appleskin/pull/2))
+- **Mod Catalog Metadata and Icon**: AppleSkin now displays its 64x64 upstream icon, description, author and contributor credits, and project links in Mod Menu. ([#2](https://github.com/MarrowMC/appleskin/pull/2))
+- **Command Tab-Completion**: Added declarative client command registration for `/appleskin` and its `config`, `reload`, and `reset` subcommands. ([#2](https://github.com/MarrowMC/appleskin/pull/2))
+
+### Config & UI
+
+#### Improvements
+
+- Added `on_screen_lifecycle` (`.ScreenLifecycle`) handling `SCREEN_EVENT_OPEN_CONFIG` via `Ui.open_local_screen_ex` with `SCREEN_FLAG_ALLOW_OVER_MENU` and `SCREEN_FLAG_MENU_BG` (plus `SCREEN_FLAG_PAUSE` when `SCREEN_EV_IN_WORLD` is set), and `SCREEN_EVENT_CLOSE` cleanup. ([#2](https://github.com/MarrowMC/appleskin/pull/2))
+- Added `MCAT` manifest metadata (`has_config_screen: true`, `description`, `icon`, `repo`, `homepage`, `issues`, `authors`, `contributors`, `links`, `namespaces`) reusing the existing Unlicense `assets/appleskin/appleskin.png` icon, and bumped `sdk` to `^0.3.8`. ([#2](https://github.com/MarrowMC/appleskin/pull/2))
+- Declared the client-side `appleskin` command tree in `marrow.blood` (`commands:`) for `config`, `reload`, and `reset`. ([#2](https://github.com/MarrowMC/appleskin/pull/2))
+
+#### Bug fixes
+
+- Guarded config screen rendering and `Escape` handling on `Ui.gui_screen_id() == CONFIG_SCREEN_ID` and cancelled handled `Escape` events so closing AppleSkin's config screen returns to a parent screen (such as Mod Menu) instead of closing both or exiting while paused. ([#2](https://github.com/MarrowMC/appleskin/pull/2))
+
+**Full Changelog**: https://github.com/MarrowMC/appleskin/compare/v0.0.1...v0.0.2
+
 ## 2026-12-25 v0.0.1
 
 Initial unofficial, clean-room Marrow port of [squeek502/AppleSkin](https://github.com/squeek502/AppleSkin) `3.0.10` (`26.4-fabric`, `8898bc3df4c1df562e1ac0cabad95ec781884a73`, Unlicense) for standalone vanilla Minecraft `26.4.1`. Not made by, endorsed by, or affiliated with `squeek502`. Requires Marrow `v0.3.8+` (post-`v0.3.7` `259ac118`, `SDK_SCHEMA_HASH = 0xC445AA1F434E8AB4`).

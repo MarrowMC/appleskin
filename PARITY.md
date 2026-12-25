@@ -122,7 +122,7 @@ All 22 upstream JSON files copied verbatim and verified valid JSON (compiled to 
 | API-7 | `TooltipOverlayRenderEvent` | `api/event/TooltipOverlayEvent.java` | `api.blood` | `done` |
 | INT-1 | JEI / recipe-viewer item tooltip rendering | `mixin/JEIRenderHelperMixin.java` | `tooltip.blood`, `hooks.blood` | `done` |
 
-*(Note: `on_item_tooltip` handles `TOOLTIP_FLAG_SHOW_ITEM` emitted by `Ui.tooltip_show_item` and `kit_vanilla.mc_item_tooltip_sdk` identically to vanilla slot tooltips. Optional future Mod Menu `config_screen` button discovery is tracked as a non-blocking `v0.0.2` enhancement once Marrow's Mod Menu entrypoint lands.)*
+*(Note: `on_item_tooltip` handles `TOOLTIP_FLAG_SHOW_ITEM` emitted by `Ui.tooltip_show_item` and `kit_vanilla.mc_item_tooltip_sdk` identically to vanilla slot tooltips. Mod Menu integration (`MCAT` metadata, `assets/appleskin/appleskin.png` icon, `has_config_screen: true`, `.ScreenLifecycle` `SCREEN_EVENT_OPEN_CONFIG`, and `commands:` tab-completion) shipped in `v0.0.2`.)*
 
 ## 16. Security and Math Invariants
 
