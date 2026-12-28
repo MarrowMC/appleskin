@@ -1,9 +1,206 @@
 namespace appleskin
 
-// Explicit, reflection-free Blood equivalents of upstream `squeek.appleskin.api.event.*`.
+// Explicit, reflection-free Blood equivalents of upstream `squeek.appleskin.api.event.*`,
+// wired live over Marrow's cross-mod service bus (`appleskin.api.v1`) and topic bus
+// (`appleskin.events.v1`).
 //
-// Downstream Blood mods or packs can inspect, modify, or cancel these value
-// structs directly when composing AppleSkin's food query, HUD, and tooltip helpers.
+// How downstream mods subscribe:
+// 1. Declare `has_services: true` and implement `on_service_call` in the listener mod.
+// 2. Call `Core.service_subscribe(marrow.service_hash("appleskin.events.v1"), true)`.
+// 3. Call `Core.service_call(marrow.service_hash("appleskin.api.v1"), API_OP_REGISTER_LISTENER, req, mut out)`
+//    where `req` is encoded with `encode_listener_mask_req(mask)`.
+//
+// Why step 3 is required:
+// Marrow v0.3.10..=v0.3.22 does not expose a `Core.service_has_subscribers(topic_hash)`
+// probe, and `Core.service_emit` allocates request and response `Vec<u8>` buffers inside
+// the SDK layer on every call. Gating emission on a bounded per-slot listener bitmask
+// guarantees zero heap allocations and zero vtable calls per frame when no mod listens
+// for an event, while keeping each mod's registration isolated on unregister.
+//
+// All wire frames are fixed-length little-endian with a leading `API_VERSION` byte (`1`).
+// Subscribers return an empty `Vec<u8>` to leave an event unchanged. Decoders fail closed
+// on wrong length, wrong version, unknown flags, non-0/1 booleans, `NaN`, `+/-Infinity`,
+// and out-of-range values, and normalize `-0.0` to `+0.0`.
+
+/// Canonical `provides` token and `Core.service_call` identifier.
+pub const API_SERVICE_ID: str = "appleskin.api.v1"
+
+/// Canonical `Core.service_subscribe` / `Core.service_emit` topic for AppleSkin events.
+pub const API_EVENTS_TOPIC_ID: str = "appleskin.events.v1"
+
+/// Wire protocol version byte for `appleskin.api.v1` and `appleskin.events.v1`.
+pub const API_VERSION: u8 = 1u8
+
+/// Service opcode: query protocol version and supported event bitmask.
+/// Request: empty (`0` bytes). Response: `status(1) + version(1) + supported_mask(4 LE)`.
+pub const API_OP_VERSION: u16 = 1u16
+
+/// Service opcode: OR an event bitmask into the calling mod slot's listener registration.
+/// Request: `version(1) + event_mask(4 LE)`. Response: `status(1) + version(1) + slot_mask(4 LE)`.
+pub const API_OP_REGISTER_LISTENER: u16 = 2u16
+
+/// Service opcode: clear an event bitmask from the calling mod slot's listener registration.
+/// Request: `version(1) + event_mask(4 LE)`. Response: `status(1) + version(1) + slot_mask(4 LE)`.
+pub const API_OP_UNREGISTER_LISTENER: u16 = 3u16
+
+/// Service opcode: query default and event-modified `FoodProperties` for a stack.
+/// Requires caller `marrow.CALLER_CAP_WORLD_READ`.
+/// Request: `version(1) + player_id(4 LE) + item_hash(8 LE) + meta_id(4 LE)`.
+/// Response: `status(1) + version(1) + default_food(9) + modified_food(9)`.
+pub const API_OP_QUERY_FOOD_VALUES: u16 = 4u16
+
+/// Service response status: request succeeded.
+pub const API_STATUS_OK: u8 = 0u8
+/// Service response status: malformed request, unsupported version, or unknown opcode.
+pub const API_STATUS_BAD_REQ: u8 = 1u8
+/// Service response status: target stack is not a consumable food.
+pub const API_STATUS_NOT_FOUND: u8 = 2u8
+/// Service response status: caller lacks a required capability.
+pub const API_STATUS_DENIED: u8 = 3u8
+/// Service response status: listener table has reached `MAX_API_LISTENERS`.
+pub const API_STATUS_FULL: u8 = 4u8
+/// Service response status: AppleSkin state lease is temporarily busy.
+pub const API_STATUS_BUSY: u8 = 5u8
+
+/// Event topic opcode for `FoodValuesEvent`.
+pub const API_EV_FOOD_VALUES: u16 = 1u16
+/// Event topic opcode for `ExhaustionOverlayEvent`.
+pub const API_EV_EXHAUSTION_OVERLAY: u16 = 2u16
+/// Event topic opcode for `SaturationOverlayEvent`.
+pub const API_EV_SATURATION_OVERLAY: u16 = 3u16
+/// Event topic opcode for `HungerRestoredOverlayEvent`.
+pub const API_EV_HUNGER_RESTORED_OVERLAY: u16 = 4u16
+/// Event topic opcode for `HealthRestoredOverlayEvent`.
+pub const API_EV_HEALTH_RESTORED_OVERLAY: u16 = 5u16
+/// Event topic opcode for `TooltipOverlayPreEvent`.
+pub const API_EV_TOOLTIP_OVERLAY_PRE: u16 = 6u16
+/// Event topic opcode for `TooltipOverlayRenderEvent`.
+pub const API_EV_TOOLTIP_OVERLAY_RENDER: u16 = 7u16
+
+/// Listener bitmask bit for `FoodValuesEvent`.
+pub const API_EV_MASK_FOOD_VALUES: u32 = 1u32 << 0u32
+/// Listener bitmask bit for `ExhaustionOverlayEvent`.
+pub const API_EV_MASK_EXHAUSTION_OVERLAY: u32 = 1u32 << 1u32
+/// Listener bitmask bit for `SaturationOverlayEvent`.
+pub const API_EV_MASK_SATURATION_OVERLAY: u32 = 1u32 << 2u32
+/// Listener bitmask bit for `HungerRestoredOverlayEvent`.
+pub const API_EV_MASK_HUNGER_RESTORED_OVERLAY: u32 = 1u32 << 3u32
+/// Listener bitmask bit for `HealthRestoredOverlayEvent`.
+pub const API_EV_MASK_HEALTH_RESTORED_OVERLAY: u32 = 1u32 << 4u32
+/// Listener bitmask bit for `TooltipOverlayPreEvent`.
+pub const API_EV_MASK_TOOLTIP_OVERLAY_PRE: u32 = 1u32 << 5u32
+/// Listener bitmask bit for `TooltipOverlayRenderEvent`.
+pub const API_EV_MASK_TOOLTIP_OVERLAY_RENDER: u32 = 1u32 << 6u32
+/// Bitmask containing all 7 supported AppleSkin events.
+pub const API_EV_MASK_ALL: u32 = 0x7Fu32
+
+/// Overlay/tooltip reply flag: cancel the event (sticky across subscribers).
+pub const API_REPLY_FLAG_CANCEL: u8 = 1u8 << 0u8
+/// Overlay/tooltip reply flag: apply the reply's `(x, y)` coordinates.
+pub const API_REPLY_FLAG_SET_POS: u8 = 1u8 << 1u8
+/// Overlay/tooltip reply flag: apply the reply's value (`exhaustion`, `saturation_level`, `modified_health`, or `FoodProperties`).
+pub const API_REPLY_FLAG_SET_VALUE: u8 = 1u8 << 2u8
+
+/// Maximum distinct mod slots tracked in `ApiListenerTable`.
+pub const MAX_API_LISTENERS: u64 = 64u64
+
+/// Stack reply buffer size used during `Core.service_emit` (fits 64 max-size 27-byte frames).
+pub const API_EMIT_REPLY_BUF_BYTES: u64 = 2048u64
+
+/// Minimum accepted `FoodProperties.nutrition` and `current_food_level` on the wire.
+pub const API_MIN_NUTRITION: i32 = 0i32
+/// Maximum accepted `FoodProperties.nutrition` and `current_food_level` on the wire.
+pub const API_MAX_NUTRITION: i32 = 1024i32
+/// Minimum accepted `FoodProperties.saturation` on the wire (negative renders red tooltip icons).
+pub const API_MIN_SATURATION: f32 = -1024.0f32
+/// Maximum accepted `FoodProperties.saturation` and `saturation_level` on the wire.
+pub const API_MAX_SATURATION: f32 = 1024.0f32
+/// Maximum accepted `ExhaustionOverlayEvent.exhaustion` on the wire.
+pub const API_MAX_EXHAUSTION: f32 = 1024.0f32
+/// Maximum accepted `HealthRestoredOverlayEvent.modified_health` on the wire.
+pub const API_MAX_HEALTH: f32 = 2048.0f32
+/// Minimum accepted logical GUI coordinate (`x` or `y`) on the wire.
+pub const API_MIN_COORD: i32 = -16384i32
+/// Maximum accepted logical GUI coordinate (`x` or `y`) on the wire.
+pub const API_MAX_COORD: i32 = 16384i32
+
+/// Exact wire size of an encoded `FoodProperties` (`nutrition: i32, saturation: f32, can_always_eat: u8`).
+pub const API_FOOD_BYTES: u64 = 9u64
+/// Exact wire size of `API_OP_REGISTER_LISTENER` and `API_OP_UNREGISTER_LISTENER` requests.
+pub const API_LISTENER_REQ_BYTES: u64 = 5u64
+/// Exact wire size of `API_OP_VERSION`, `API_OP_REGISTER_LISTENER`, and `API_OP_UNREGISTER_LISTENER` OK responses.
+pub const API_MASK_RESP_BYTES: u64 = 6u64
+/// Exact wire size of an `API_OP_QUERY_FOOD_VALUES` request.
+pub const API_QUERY_FOOD_REQ_BYTES: u64 = 17u64
+/// Exact wire size of an `API_OP_QUERY_FOOD_VALUES` OK response.
+pub const API_QUERY_FOOD_RESP_BYTES: u64 = 20u64
+/// Exact wire size of an error response (`status: u8, version: u8`).
+pub const API_ERR_RESP_BYTES: u64 = 2u64
+
+/// Exact wire size of a `FoodValuesEvent` payload.
+pub const API_EV_FOOD_VALUES_BYTES: u64 = 35u64
+/// Exact wire size of a `FoodValuesEvent` subscriber reply.
+pub const API_REPLY_FOOD_VALUES_BYTES: u64 = 10u64
+/// Exact wire size of an `ExhaustionOverlayEvent` payload.
+pub const API_EV_EXHAUSTION_BYTES: u64 = 14u64
+/// Exact wire size of an `ExhaustionOverlayEvent` subscriber reply.
+pub const API_REPLY_EXHAUSTION_BYTES: u64 = 14u64
+/// Exact wire size of a `SaturationOverlayEvent` payload.
+pub const API_EV_SATURATION_BYTES: u64 = 14u64
+/// Exact wire size of a `SaturationOverlayEvent` subscriber reply.
+pub const API_REPLY_SATURATION_BYTES: u64 = 14u64
+/// Exact wire size of a `HungerRestoredOverlayEvent` payload.
+pub const API_EV_HUNGER_RESTORED_BYTES: u64 = 31u64
+/// Exact wire size of a `HungerRestoredOverlayEvent` subscriber reply.
+pub const API_REPLY_HUNGER_RESTORED_BYTES: u64 = 19u64
+/// Exact wire size of a `HealthRestoredOverlayEvent` payload.
+pub const API_EV_HEALTH_RESTORED_BYTES: u64 = 31u64
+/// Exact wire size of a `HealthRestoredOverlayEvent` subscriber reply.
+pub const API_REPLY_HEALTH_RESTORED_BYTES: u64 = 14u64
+/// Exact wire size of a `TooltipOverlayPreEvent` payload.
+pub const API_EV_TOOLTIP_PRE_BYTES: u64 = 28u64
+/// Exact wire size of a `TooltipOverlayPreEvent` subscriber reply.
+pub const API_REPLY_TOOLTIP_PRE_BYTES: u64 = 11u64
+/// Exact wire size of a `TooltipOverlayRenderEvent` payload.
+pub const API_EV_TOOLTIP_RENDER_BYTES: u64 = 36u64
+/// Exact wire size of a `TooltipOverlayRenderEvent` subscriber reply.
+pub const API_REPLY_TOOLTIP_RENDER_BYTES: u64 = 19u64
+
+priv const FLAGS_OVERLAY_ALL: u8 = API_REPLY_FLAG_CANCEL | API_REPLY_FLAG_SET_POS | API_REPLY_FLAG_SET_VALUE
+priv const FLAGS_TOOLTIP_PRE: u8 = API_REPLY_FLAG_CANCEL | API_REPLY_FLAG_SET_VALUE
+
+/// Failure reason returned when decoding a malformed or out-of-range API frame.
+@derive(Copy, Eq)
+pub enum ApiDecodeError {
+    /// Payload byte length did not match the exact expected size.
+    BadLength
+    /// Leading version byte did not equal `API_VERSION`.
+    BadVersion
+    /// Flag byte or event bitmask contained unknown bits (or was zero when required non-zero).
+    BadFlags
+    /// Boolean byte was neither `0x00` nor `0x01`.
+    BadBool
+    /// Float field was `NaN` or `+/-Infinity`.
+    NonFinite
+    /// Numeric field fell outside its allowed sanity range.
+    OutOfRange
+}
+
+/// Returns the canonical `xxh64` service hash for `appleskin.api.v1`.
+@budget(max_heap_allocs: 0)
+pub fn api_service_hash() -> u64 {
+    marrow.service_hash(API_SERVICE_ID)
+}
+
+/// Returns the canonical `xxh64` topic hash for `appleskin.events.v1`.
+@budget(max_heap_allocs: 0)
+pub fn api_events_topic_hash() -> u64 {
+    marrow.service_hash(API_EVENTS_TOPIC_ID)
+}
+
+// ---------------------------------------------------------------------------
+// Public event value structs (matching upstream `squeek.appleskin.api.event.*`)
+// ---------------------------------------------------------------------------
 
 /// Event payload allowing callers to customize displayed food values for a stack,
 /// matching upstream `FoodValuesEvent`.
@@ -95,6 +292,9 @@ pub struct TooltipOverlayPreEvent {
 }
 
 /// Cancellable tooltip render event, matching `TooltipOverlayEvent.Render`.
+///
+/// During `HOOK_ITEM_TOOLTIP`, `(x, y)` is the component-local origin `(0, 0)` because
+/// Minecraft computes final screen placement after `TOOLTIP_KIND_LINES` returns.
 @derive(Copy, Eq)
 pub struct TooltipOverlayRenderEvent {
     /// Canonical `xxh64("ns:path", 0)` item identifier hash.
@@ -109,4 +309,1236 @@ pub struct TooltipOverlayRenderEvent {
     pub modified_food: FoodProperties
     /// Set to `true` to keep reserved space while skipping rendering.
     pub canceled: bool
+}
+
+/// Decoded subscriber reply for scalar-float HUD overlay events
+/// (`ExhaustionOverlayEvent`, `SaturationOverlayEvent`, `HealthRestoredOverlayEvent`).
+@derive(Copy, Eq)
+pub struct ScalarOverlayReply {
+    /// Bitmask of `API_REPLY_FLAG_*` bits to apply.
+    pub flags: u8
+    /// Replacement scalar (`exhaustion`, `saturation_level`, or `modified_health`) when `SET_VALUE` is set.
+    pub value: f32
+    /// Replacement X coordinate when `SET_POS` is set.
+    pub x: i32
+    /// Replacement Y coordinate when `SET_POS` is set.
+    pub y: i32
+}
+
+/// Decoded subscriber reply for `HungerRestoredOverlayEvent` and `TooltipOverlayRenderEvent`.
+@derive(Copy, Eq)
+pub struct FoodOverlayReply {
+    /// Bitmask of `API_REPLY_FLAG_*` bits to apply.
+    pub flags: u8
+    /// Replacement `FoodProperties` when `SET_VALUE` is set.
+    pub food: FoodProperties
+    /// Replacement X coordinate when `SET_POS` is set.
+    pub x: i32
+    /// Replacement Y coordinate when `SET_POS` is set.
+    pub y: i32
+}
+
+/// Decoded subscriber reply for `TooltipOverlayPreEvent`.
+@derive(Copy, Eq)
+pub struct TooltipPreReply {
+    /// Bitmask of `API_REPLY_FLAG_CANCEL` and `API_REPLY_FLAG_SET_VALUE`.
+    pub flags: u8
+    /// Replacement `modified_food` when `SET_VALUE` is set.
+    pub modified_food: FoodProperties
+}
+
+// ---------------------------------------------------------------------------
+// Bounded per-slot listener registry
+// ---------------------------------------------------------------------------
+
+/// One registered downstream mod slot and its active `API_EV_MASK_*` bitmask.
+/// An entry with `mask == 0` is vacant (so `slot == 0` is a valid caller slot).
+@derive(Copy, Eq)
+pub struct ApiListenerEntry {
+    /// Authenticated Marrow mod slot index.
+    pub slot: u32
+    /// Active `API_EV_MASK_*` bitmask (`0` when vacant).
+    pub mask: u32
+}
+
+/// Fixed-capacity, zero-allocation table of registered `appleskin.events.v1` listeners.
+@derive(Copy, Eq)
+pub struct ApiListenerTable {
+    priv entries: [ApiListenerEntry; 64]
+    priv combined_mask: u32
+    priv count: u32
+}
+
+/// Returns an empty `ApiListenerTable`.
+@budget(max_heap_allocs: 0)
+pub fn ApiListenerTable.new() -> ApiListenerTable {
+    ApiListenerTable {
+        entries: [ApiListenerEntry { slot: 0u32, mask: 0u32 }; 64]
+        combined_mask: 0u32
+        count: 0u32
+    }
+}
+
+/// Returns the bitwise OR of all registered listener masks.
+@budget(max_heap_allocs: 0)
+pub fn ApiListenerTable.active_mask(t: ApiListenerTable) -> u32 {
+    t.combined_mask
+}
+
+/// Returns `true` when at least one mod slot is registered for `event_bit`.
+@budget(max_heap_allocs: 0)
+pub fn ApiListenerTable.has_listener(t: ApiListenerTable, event_bit: u32) -> bool {
+    (t.combined_mask & event_bit) != 0u32
+}
+
+/// Returns the number of distinct mod slots currently registered.
+@budget(max_heap_allocs: 0)
+pub fn ApiListenerTable.count(t: ApiListenerTable) -> u32 {
+    t.count
+}
+
+/// Returns the active event bitmask registered for `slot`, or `0` if unregistered.
+@budget(max_heap_allocs: 0)
+pub fn ApiListenerTable.slot_mask(t: ApiListenerTable, slot: u32) -> u32 {
+    let i: u64 = 0u64
+    while i < MAX_API_LISTENERS {
+        if t.entries[i].mask != 0u32 && t.entries[i].slot == slot {
+            return t.entries[i].mask
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+/// Adds `mask` bits to `slot`'s registration, returning the slot's updated mask.
+/// Fails with `API_STATUS_BAD_REQ` for zero/unknown bits or `API_STATUS_FULL` at capacity.
+@budget(max_heap_allocs: 0)
+pub fn ApiListenerTable.register(mut t: ApiListenerTable, slot: u32, mask: u32) -> Result<u32, u8> {
+    if mask == 0u32 || (mask & (~API_EV_MASK_ALL)) != 0u32 {
+        return .Err(API_STATUS_BAD_REQ)
+    }
+    let free_idx: u64 = MAX_API_LISTENERS
+    let i: u64 = 0u64
+    while i < MAX_API_LISTENERS {
+        if t.entries[i].mask != 0u32 {
+            if t.entries[i].slot == slot {
+                let next: u32 = t.entries[i].mask | mask
+                t.entries[i].mask = next
+                t.combined_mask = t.combined_mask | next
+                return .Ok(next)
+            }
+        } else if free_idx == MAX_API_LISTENERS {
+            free_idx = i
+        }
+        i += 1u64
+    }
+    if free_idx == MAX_API_LISTENERS {
+        return .Err(API_STATUS_FULL)
+    }
+    t.entries[free_idx] = ApiListenerEntry { slot, mask }
+    t.combined_mask = t.combined_mask | mask
+    t.count += 1u32
+    .Ok(mask)
+}
+
+/// Clears `mask` bits from `slot`'s registration and recomputes `combined_mask`
+/// so other registered mod slots remain unaffected. Returns the slot's remaining mask.
+@budget(max_heap_allocs: 0)
+pub fn ApiListenerTable.unregister(mut t: ApiListenerTable, slot: u32, mask: u32) -> Result<u32, u8> {
+    if mask == 0u32 || (mask & (~API_EV_MASK_ALL)) != 0u32 {
+        return .Err(API_STATUS_BAD_REQ)
+    }
+    let remaining: u32 = 0u32
+    let combined: u32 = 0u32
+    let count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < MAX_API_LISTENERS {
+        let cur: u32 = t.entries[i].mask
+        if cur != 0u32 {
+            if t.entries[i].slot == slot {
+                let next: u32 = cur & (~mask)
+                t.entries[i].mask = next
+                if next == 0u32 {
+                    t.entries[i].slot = 0u32
+                } else {
+                    combined = combined | next
+                    count += 1u32
+                }
+                remaining = next
+            } else {
+                combined = combined | cur
+                count += 1u32
+            }
+        }
+        i += 1u64
+    }
+    t.combined_mask = combined
+    t.count = count
+    .Ok(remaining)
+}
+
+/// Removes all registered listeners.
+@budget(max_heap_allocs: 0)
+pub fn ApiListenerTable.clear(mut t: ApiListenerTable) {
+    let i: u64 = 0u64
+    while i < MAX_API_LISTENERS {
+        t.entries[i] = ApiListenerEntry { slot: 0u32, mask: 0u32 }
+        i += 1u64
+    }
+    t.combined_mask = 0u32
+    t.count = 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian wire primitives and strict validators (zero heap allocs)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn norm_f32(v: f32) -> f32 {
+    if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_norm_f32(mut dst: [u8], off: u64, v: f32) {
+    wire.put_f32_le(mut dst, off, norm_f32(v))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn read_bounded_f32(src: [u8], off: u64, lo: f32, hi: f32) -> Result<f32, ApiDecodeError> {
+    let v: f32 = wire.get_f32_le(src, off)
+    if !std.f32.is_finite(v) {
+        return .Err(.NonFinite)
+    }
+    if v < lo || v > hi {
+        return .Err(.OutOfRange)
+    }
+    .Ok(norm_f32(v))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn get_bool(src: [u8], off: u64) -> Result<bool, ApiDecodeError> {
+    let b: u8 = src[off]
+    if b == 0u8 {
+        .Ok(false)
+    } else if b == 1u8 {
+        .Ok(true)
+    } else {
+        .Err(.BadBool)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn coord_valid(v: i32) -> bool {
+    v >= API_MIN_COORD && v <= API_MAX_COORD
+}
+
+@budget(max_heap_allocs: 0)
+priv fn get_coord_le(src: [u8], off: u64) -> Result<i32, ApiDecodeError> {
+    let v: i32 = wire.get_i32_le(src, off)
+    if !coord_valid(v) {
+        return .Err(.OutOfRange)
+    }
+    .Ok(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn f32_in_range(v: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(v) && v >= lo && v <= hi
+}
+
+/// Returns `true` when `food` has bounded nutrition and finite, bounded saturation.
+@budget(max_heap_allocs: 0)
+pub fn api_food_valid(food: FoodProperties) -> bool {
+    food.nutrition >= API_MIN_NUTRITION
+        && food.nutrition <= API_MAX_NUTRITION
+        && f32_in_range(food.saturation, API_MIN_SATURATION, API_MAX_SATURATION)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_food_le(mut dst: [u8], off: u64, food: FoodProperties) {
+    wire.put_i32_le(mut dst, off, food.nutrition)
+    write_norm_f32(mut dst, off + 4u64, food.saturation)
+    dst[off + 8u64] = if food.can_always_eat { 1u8 } else { 0u8 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn get_food_le(src: [u8], off: u64) -> Result<FoodProperties, ApiDecodeError> {
+    let nutrition: i32 = wire.get_i32_le(src, off)
+    if nutrition < API_MIN_NUTRITION || nutrition > API_MAX_NUTRITION {
+        return .Err(.OutOfRange)
+    }
+    let sat: f32 = match read_bounded_f32(src, off + 4u64, API_MIN_SATURATION, API_MAX_SATURATION) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let always: bool = match get_bool(src, off + 8u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(FoodProperties { nutrition, saturation: sat, can_always_eat: always })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_hdr(raw: [u8], expected_len: u64) -> Result<(), ApiDecodeError> {
+    if raw.len() != expected_len {
+        return .Err(.BadLength)
+    }
+    if raw[0u64] != API_VERSION {
+        return .Err(.BadVersion)
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `appleskin.api.v1` service request/response codecs
+// ---------------------------------------------------------------------------
+
+/// Encodes an `API_OP_REGISTER_LISTENER` or `API_OP_UNREGISTER_LISTENER` request.
+/// Returns `.None` if `event_mask` is zero or contains unknown bits.
+@budget(max_heap_allocs: 0)
+pub fn encode_listener_mask_req(event_mask: u32) -> Option<[u8; 5]> {
+    if event_mask == 0u32 || (event_mask & (~API_EV_MASK_ALL)) != 0u32 {
+        return .None
+    }
+    let out: [u8; 5] = [0u8; 5]
+    out[0u64] = API_VERSION
+    wire.put_u32_le(mut out, 1u64, event_mask)
+    .Some(out)
+}
+
+/// Strictly decodes an `API_OP_REGISTER_LISTENER` or `API_OP_UNREGISTER_LISTENER` request.
+@budget(max_heap_allocs: 0)
+pub fn decode_listener_mask_req(raw: [u8]) -> Result<u32, ApiDecodeError> {
+    if check_hdr(raw, API_LISTENER_REQ_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let mask: u32 = wire.get_u32_le(raw, 1u64)
+    if mask == 0u32 || (mask & (~API_EV_MASK_ALL)) != 0u32 {
+        return .Err(.BadFlags)
+    }
+    .Ok(mask)
+}
+
+/// Strictly decodes a 6-byte `status + version + mask` response (or 2-byte error response).
+/// Returns `.Ok((status, mask))` (`mask == 0` on error responses).
+@budget(max_heap_allocs: 0)
+pub fn decode_mask_resp(raw: [u8]) -> Result<(u8, u32), ApiDecodeError> {
+    if raw.len() == API_ERR_RESP_BYTES {
+        if raw[1u64] != API_VERSION {
+            return .Err(.BadVersion)
+        }
+        if raw[0u64] == API_STATUS_OK {
+            return .Err(.BadLength)
+        }
+        return .Ok((raw[0u64], 0u32))
+    }
+    if raw.len() != API_MASK_RESP_BYTES {
+        return .Err(.BadLength)
+    }
+    if raw[1u64] != API_VERSION {
+        return .Err(.BadVersion)
+    }
+    let mask: u32 = wire.get_u32_le(raw, 2u64)
+    if (mask & (~API_EV_MASK_ALL)) != 0u32 {
+        return .Err(.BadFlags)
+    }
+    .Ok((raw[0u64], mask))
+}
+
+/// Encodes an `API_OP_QUERY_FOOD_VALUES` request.
+@budget(max_heap_allocs: 0)
+pub fn encode_query_food_req(player_id: u32, item_hash: u64, meta_id: u32) -> [u8; 17] {
+    let out: [u8; 17] = [0u8; 17]
+    out[0u64] = API_VERSION
+    wire.put_u32_le(mut out, 1u64, player_id)
+    wire.put_u64_le(mut out, 5u64, item_hash)
+    wire.put_u32_le(mut out, 13u64, meta_id)
+    out
+}
+
+/// Strictly decodes an `API_OP_QUERY_FOOD_VALUES` request into `(player_id, item_hash, meta_id)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_query_food_req(raw: [u8]) -> Result<(u32, u64, u32), ApiDecodeError> {
+    if check_hdr(raw, API_QUERY_FOOD_REQ_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok((wire.get_u32_le(raw, 1u64), wire.get_u64_le(raw, 5u64), wire.get_u32_le(raw, 13u64)))
+}
+
+/// Strictly decodes an `API_OP_QUERY_FOOD_VALUES` OK response into `(default_food, modified_food)`.
+@budget(max_heap_allocs: 0)
+pub fn decode_query_food_resp(raw: [u8]) -> Result<(FoodProperties, FoodProperties), ApiDecodeError> {
+    if raw.len() != API_QUERY_FOOD_RESP_BYTES {
+        return .Err(.BadLength)
+    }
+    if raw[0u64] != API_STATUS_OK {
+        return .Err(.BadFlags)
+    }
+    if raw[1u64] != API_VERSION {
+        return .Err(.BadVersion)
+    }
+    let def_f: FoodProperties = match get_food_le(raw, 2u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let mod_f: FoodProperties = match get_food_le(raw, 11u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((def_f, mod_f))
+}
+
+priv fn api_error_resp(status: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(API_ERR_RESP_BYTES)
+    out.push(status)
+    out.push(API_VERSION)
+    out
+}
+
+priv fn api_mask_resp(mask: u32) -> Vec<u8> {
+    let buf: [u8; 6] = [0u8; 6]
+    buf[0u64] = API_STATUS_OK
+    buf[1u64] = API_VERSION
+    wire.put_u32_le(mut buf, 2u64, mask)
+    let out: Vec<u8> = Vec.with_capacity<u8>(API_MASK_RESP_BYTES)
+    let i: u64 = 0u64
+    while i < API_MASK_RESP_BYTES {
+        out.push(buf[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn api_query_food_resp(def_f: FoodProperties, mod_f: FoodProperties) -> Vec<u8> {
+    let buf: [u8; 20] = [0u8; 20]
+    buf[0u64] = API_STATUS_OK
+    buf[1u64] = API_VERSION
+    put_food_le(mut buf, 2u64, def_f)
+    put_food_le(mut buf, 11u64, mod_f)
+    let out: Vec<u8> = Vec.with_capacity<u8>(API_QUERY_FOOD_RESP_BYTES)
+    let i: u64 = 0u64
+    while i < API_QUERY_FOOD_RESP_BYTES {
+        out.push(buf[i])
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `appleskin.events.v1` event and reply codecs (all 7 events)
+// ---------------------------------------------------------------------------
+
+/// Encodes a `FoodValuesEvent` into its 35-byte little-endian payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_food_values_event(ev: FoodValuesEvent) -> Option<[u8; 35]> {
+    if !api_food_valid(ev.default_food) || !api_food_valid(ev.modified_food) {
+        return .None
+    }
+    let out: [u8; 35] = [0u8; 35]
+    out[0u64] = API_VERSION
+    wire.put_u32_le(mut out, 1u64, ev.player_id)
+    wire.put_u64_le(mut out, 5u64, ev.item_hash)
+    wire.put_u32_le(mut out, 13u64, ev.meta_id)
+    put_food_le(mut out, 17u64, ev.default_food)
+    put_food_le(mut out, 26u64, ev.modified_food)
+    .Some(out)
+}
+
+/// Strictly decodes a 35-byte `FoodValuesEvent` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_food_values_event(raw: [u8]) -> Result<FoodValuesEvent, ApiDecodeError> {
+    if check_hdr(raw, API_EV_FOOD_VALUES_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let def_f: FoodProperties = match get_food_le(raw, 17u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let mod_f: FoodProperties = match get_food_le(raw, 26u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(FoodValuesEvent {
+        player_id: wire.get_u32_le(raw, 1u64)
+        item_hash: wire.get_u64_le(raw, 5u64)
+        meta_id: wire.get_u32_le(raw, 13u64)
+        default_food: def_f
+        modified_food: mod_f
+    })
+}
+
+/// Encodes a `FoodValuesEvent` subscriber reply (`10` bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_food_values_reply(modified_food: FoodProperties) -> Option<[u8; 10]> {
+    if !api_food_valid(modified_food) {
+        return .None
+    }
+    let out: [u8; 10] = [0u8; 10]
+    out[0u64] = API_VERSION
+    put_food_le(mut out, 1u64, modified_food)
+    .Some(out)
+}
+
+/// Strictly decodes a 10-byte `FoodValuesEvent` subscriber reply.
+@budget(max_heap_allocs: 0)
+pub fn decode_food_values_reply(raw: [u8]) -> Result<FoodProperties, ApiDecodeError> {
+    if check_hdr(raw, API_REPLY_FOOD_VALUES_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    get_food_le(raw, 1u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_scalar_overlay_event(val: f32, max_val: f32, x: i32, y: i32, canceled: bool) -> Option<[u8; 14]> {
+    if !f32_in_range(val, 0.0f32, max_val) || !coord_valid(x) || !coord_valid(y) {
+        return .None
+    }
+    let out: [u8; 14] = [0u8; 14]
+    out[0u64] = API_VERSION
+    write_norm_f32(mut out, 1u64, val)
+    wire.put_i32_le(mut out, 5u64, x)
+    wire.put_i32_le(mut out, 9u64, y)
+    out[13u64] = if canceled { 1u8 } else { 0u8 }
+    .Some(out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_scalar_overlay_event(raw: [u8], max_val: f32) -> Result<(f32, i32, i32, bool), ApiDecodeError> {
+    if check_hdr(raw, 14u64) is .Err(e) {
+        return .Err(e)
+    }
+    let val: f32 = match read_bounded_f32(raw, 1u64, 0.0f32, max_val) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let x: i32 = match get_coord_le(raw, 5u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let y: i32 = match get_coord_le(raw, 9u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let canceled: bool = match get_bool(raw, 13u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok((val, x, y, canceled))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_scalar_overlay_reply(flags: u8, val: f32, max_val: f32, x: i32, y: i32) -> Option<[u8; 14]> {
+    if (flags & (~FLAGS_OVERLAY_ALL)) != 0u8
+        || !f32_in_range(val, 0.0f32, max_val)
+        || !coord_valid(x)
+        || !coord_valid(y)
+    {
+        return .None
+    }
+    let out: [u8; 14] = [0u8; 14]
+    out[0u64] = API_VERSION
+    out[1u64] = flags
+    write_norm_f32(mut out, 2u64, val)
+    wire.put_i32_le(mut out, 6u64, x)
+    wire.put_i32_le(mut out, 10u64, y)
+    .Some(out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn decode_scalar_overlay_reply(raw: [u8], max_val: f32) -> Result<ScalarOverlayReply, ApiDecodeError> {
+    if check_hdr(raw, 14u64) is .Err(e) {
+        return .Err(e)
+    }
+    let flags: u8 = raw[1u64]
+    if (flags & (~FLAGS_OVERLAY_ALL)) != 0u8 {
+        return .Err(.BadFlags)
+    }
+    let value: f32 = match read_bounded_f32(raw, 2u64, 0.0f32, max_val) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let x: i32 = match get_coord_le(raw, 6u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let y: i32 = match get_coord_le(raw, 10u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(ScalarOverlayReply { flags, value, x, y })
+}
+
+/// Encodes an `ExhaustionOverlayEvent` into its 14-byte little-endian payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_exhaustion_overlay_event(ev: ExhaustionOverlayEvent) -> Option<[u8; 14]> {
+    encode_scalar_overlay_event(ev.exhaustion, API_MAX_EXHAUSTION, ev.x, ev.y, ev.canceled)
+}
+
+/// Strictly decodes a 14-byte `ExhaustionOverlayEvent` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_exhaustion_overlay_event(raw: [u8]) -> Result<ExhaustionOverlayEvent, ApiDecodeError> {
+    match decode_scalar_overlay_event(raw, API_MAX_EXHAUSTION) {
+        .Ok((exhaustion, x, y, canceled)) => .Ok(ExhaustionOverlayEvent { exhaustion, x, y, canceled }),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Encodes an `ExhaustionOverlayEvent` subscriber reply (`14` bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_exhaustion_overlay_reply(flags: u8, exhaustion: f32, x: i32, y: i32) -> Option<[u8; 14]> {
+    encode_scalar_overlay_reply(flags, exhaustion, API_MAX_EXHAUSTION, x, y)
+}
+
+/// Strictly decodes a 14-byte `ExhaustionOverlayEvent` subscriber reply.
+@budget(max_heap_allocs: 0)
+pub fn decode_exhaustion_overlay_reply(raw: [u8]) -> Result<ScalarOverlayReply, ApiDecodeError> {
+    decode_scalar_overlay_reply(raw, API_MAX_EXHAUSTION)
+}
+
+/// Encodes a `SaturationOverlayEvent` into its 14-byte little-endian payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_saturation_overlay_event(ev: SaturationOverlayEvent) -> Option<[u8; 14]> {
+    encode_scalar_overlay_event(ev.saturation_level, API_MAX_SATURATION, ev.x, ev.y, ev.canceled)
+}
+
+/// Strictly decodes a 14-byte `SaturationOverlayEvent` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_saturation_overlay_event(raw: [u8]) -> Result<SaturationOverlayEvent, ApiDecodeError> {
+    match decode_scalar_overlay_event(raw, API_MAX_SATURATION) {
+        .Ok((saturation_level, x, y, canceled)) => .Ok(SaturationOverlayEvent { saturation_level, x, y, canceled }),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Encodes a `SaturationOverlayEvent` subscriber reply (`14` bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_saturation_overlay_reply(flags: u8, saturation_level: f32, x: i32, y: i32) -> Option<[u8; 14]> {
+    encode_scalar_overlay_reply(flags, saturation_level, API_MAX_SATURATION, x, y)
+}
+
+/// Strictly decodes a 14-byte `SaturationOverlayEvent` subscriber reply.
+@budget(max_heap_allocs: 0)
+pub fn decode_saturation_overlay_reply(raw: [u8]) -> Result<ScalarOverlayReply, ApiDecodeError> {
+    decode_scalar_overlay_reply(raw, API_MAX_SATURATION)
+}
+
+/// Encodes a `HungerRestoredOverlayEvent` into its 31-byte little-endian payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_hunger_restored_overlay_event(ev: HungerRestoredOverlayEvent) -> Option<[u8; 31]> {
+    if ev.current_food_level < API_MIN_NUTRITION
+        || ev.current_food_level > API_MAX_NUTRITION
+        || !api_food_valid(ev.food)
+        || !coord_valid(ev.x)
+        || !coord_valid(ev.y)
+    {
+        return .None
+    }
+    let out: [u8; 31] = [0u8; 31]
+    out[0u64] = API_VERSION
+    wire.put_i32_le(mut out, 1u64, ev.current_food_level)
+    wire.put_u64_le(mut out, 5u64, ev.item_hash)
+    put_food_le(mut out, 13u64, ev.food)
+    wire.put_i32_le(mut out, 22u64, ev.x)
+    wire.put_i32_le(mut out, 26u64, ev.y)
+    out[30u64] = if ev.canceled { 1u8 } else { 0u8 }
+    .Some(out)
+}
+
+/// Strictly decodes a 31-byte `HungerRestoredOverlayEvent` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_hunger_restored_overlay_event(raw: [u8]) -> Result<HungerRestoredOverlayEvent, ApiDecodeError> {
+    if check_hdr(raw, API_EV_HUNGER_RESTORED_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let cur: i32 = wire.get_i32_le(raw, 1u64)
+    if cur < API_MIN_NUTRITION || cur > API_MAX_NUTRITION {
+        return .Err(.OutOfRange)
+    }
+    let food: FoodProperties = match get_food_le(raw, 13u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let x: i32 = match get_coord_le(raw, 22u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let y: i32 = match get_coord_le(raw, 26u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let canceled: bool = match get_bool(raw, 30u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(HungerRestoredOverlayEvent {
+        current_food_level: cur
+        item_hash: wire.get_u64_le(raw, 5u64)
+        food
+        x
+        y
+        canceled
+    })
+}
+
+/// Encodes a `HungerRestoredOverlayEvent` subscriber reply (`19` bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_hunger_restored_overlay_reply(flags: u8, food: FoodProperties, x: i32, y: i32) -> Option<[u8; 19]> {
+    if (flags & (~FLAGS_OVERLAY_ALL)) != 0u8 || !api_food_valid(food) || !coord_valid(x) || !coord_valid(y) {
+        return .None
+    }
+    let out: [u8; 19] = [0u8; 19]
+    out[0u64] = API_VERSION
+    out[1u64] = flags
+    put_food_le(mut out, 2u64, food)
+    wire.put_i32_le(mut out, 11u64, x)
+    wire.put_i32_le(mut out, 15u64, y)
+    .Some(out)
+}
+
+/// Strictly decodes a 19-byte `HungerRestoredOverlayEvent` subscriber reply.
+@budget(max_heap_allocs: 0)
+pub fn decode_hunger_restored_overlay_reply(raw: [u8]) -> Result<FoodOverlayReply, ApiDecodeError> {
+    if check_hdr(raw, API_REPLY_HUNGER_RESTORED_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let flags: u8 = raw[1u64]
+    if (flags & (~FLAGS_OVERLAY_ALL)) != 0u8 {
+        return .Err(.BadFlags)
+    }
+    let food: FoodProperties = match get_food_le(raw, 2u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let x: i32 = match get_coord_le(raw, 11u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let y: i32 = match get_coord_le(raw, 15u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(FoodOverlayReply { flags, food, x, y })
+}
+
+/// Encodes a `HealthRestoredOverlayEvent` into its 31-byte little-endian payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_health_restored_overlay_event(ev: HealthRestoredOverlayEvent) -> Option<[u8; 31]> {
+    if !f32_in_range(ev.modified_health, 0.0f32, API_MAX_HEALTH)
+        || !api_food_valid(ev.food)
+        || !coord_valid(ev.x)
+        || !coord_valid(ev.y)
+    {
+        return .None
+    }
+    let out: [u8; 31] = [0u8; 31]
+    out[0u64] = API_VERSION
+    write_norm_f32(mut out, 1u64, ev.modified_health)
+    wire.put_u64_le(mut out, 5u64, ev.item_hash)
+    put_food_le(mut out, 13u64, ev.food)
+    wire.put_i32_le(mut out, 22u64, ev.x)
+    wire.put_i32_le(mut out, 26u64, ev.y)
+    out[30u64] = if ev.canceled { 1u8 } else { 0u8 }
+    .Some(out)
+}
+
+/// Strictly decodes a 31-byte `HealthRestoredOverlayEvent` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_health_restored_overlay_event(raw: [u8]) -> Result<HealthRestoredOverlayEvent, ApiDecodeError> {
+    if check_hdr(raw, API_EV_HEALTH_RESTORED_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let mod_hp: f32 = match read_bounded_f32(raw, 1u64, 0.0f32, API_MAX_HEALTH) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let food: FoodProperties = match get_food_le(raw, 13u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let x: i32 = match get_coord_le(raw, 22u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let y: i32 = match get_coord_le(raw, 26u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let canceled: bool = match get_bool(raw, 30u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(HealthRestoredOverlayEvent {
+        modified_health: mod_hp
+        item_hash: wire.get_u64_le(raw, 5u64)
+        food
+        x
+        y
+        canceled
+    })
+}
+
+/// Encodes a `HealthRestoredOverlayEvent` subscriber reply (`14` bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_health_restored_overlay_reply(flags: u8, modified_health: f32, x: i32, y: i32) -> Option<[u8; 14]> {
+    encode_scalar_overlay_reply(flags, modified_health, API_MAX_HEALTH, x, y)
+}
+
+/// Strictly decodes a 14-byte `HealthRestoredOverlayEvent` subscriber reply.
+@budget(max_heap_allocs: 0)
+pub fn decode_health_restored_overlay_reply(raw: [u8]) -> Result<ScalarOverlayReply, ApiDecodeError> {
+    decode_scalar_overlay_reply(raw, API_MAX_HEALTH)
+}
+
+/// Encodes a `TooltipOverlayPreEvent` into its 28-byte little-endian payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_tooltip_overlay_pre_event(ev: TooltipOverlayPreEvent) -> Option<[u8; 28]> {
+    if !api_food_valid(ev.default_food) || !api_food_valid(ev.modified_food) {
+        return .None
+    }
+    let out: [u8; 28] = [0u8; 28]
+    out[0u64] = API_VERSION
+    wire.put_u64_le(mut out, 1u64, ev.item_hash)
+    put_food_le(mut out, 9u64, ev.default_food)
+    put_food_le(mut out, 18u64, ev.modified_food)
+    out[27u64] = if ev.canceled { 1u8 } else { 0u8 }
+    .Some(out)
+}
+
+/// Strictly decodes a 28-byte `TooltipOverlayPreEvent` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_overlay_pre_event(raw: [u8]) -> Result<TooltipOverlayPreEvent, ApiDecodeError> {
+    if check_hdr(raw, API_EV_TOOLTIP_PRE_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let def_f: FoodProperties = match get_food_le(raw, 9u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let mod_f: FoodProperties = match get_food_le(raw, 18u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let canceled: bool = match get_bool(raw, 27u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(TooltipOverlayPreEvent {
+        item_hash: wire.get_u64_le(raw, 1u64)
+        default_food: def_f
+        modified_food: mod_f
+        canceled
+    })
+}
+
+/// Encodes a `TooltipOverlayPreEvent` subscriber reply (`11` bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_tooltip_overlay_pre_reply(flags: u8, modified_food: FoodProperties) -> Option<[u8; 11]> {
+    if (flags & (~FLAGS_TOOLTIP_PRE)) != 0u8 || !api_food_valid(modified_food) {
+        return .None
+    }
+    let out: [u8; 11] = [0u8; 11]
+    out[0u64] = API_VERSION
+    out[1u64] = flags
+    put_food_le(mut out, 2u64, modified_food)
+    .Some(out)
+}
+
+/// Strictly decodes an 11-byte `TooltipOverlayPreEvent` subscriber reply.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_overlay_pre_reply(raw: [u8]) -> Result<TooltipPreReply, ApiDecodeError> {
+    if check_hdr(raw, API_REPLY_TOOLTIP_PRE_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let flags: u8 = raw[1u64]
+    if (flags & (~FLAGS_TOOLTIP_PRE)) != 0u8 {
+        return .Err(.BadFlags)
+    }
+    let modified_food: FoodProperties = match get_food_le(raw, 2u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(TooltipPreReply { flags, modified_food })
+}
+
+/// Encodes a `TooltipOverlayRenderEvent` into its 36-byte little-endian payload.
+@budget(max_heap_allocs: 0)
+pub fn encode_tooltip_overlay_render_event(ev: TooltipOverlayRenderEvent) -> Option<[u8; 36]> {
+    if !coord_valid(ev.x)
+        || !coord_valid(ev.y)
+        || !api_food_valid(ev.default_food)
+        || !api_food_valid(ev.modified_food)
+    {
+        return .None
+    }
+    let out: [u8; 36] = [0u8; 36]
+    out[0u64] = API_VERSION
+    wire.put_u64_le(mut out, 1u64, ev.item_hash)
+    wire.put_i32_le(mut out, 9u64, ev.x)
+    wire.put_i32_le(mut out, 13u64, ev.y)
+    put_food_le(mut out, 17u64, ev.default_food)
+    put_food_le(mut out, 26u64, ev.modified_food)
+    out[35u64] = if ev.canceled { 1u8 } else { 0u8 }
+    .Some(out)
+}
+
+/// Strictly decodes a 36-byte `TooltipOverlayRenderEvent` payload.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_overlay_render_event(raw: [u8]) -> Result<TooltipOverlayRenderEvent, ApiDecodeError> {
+    if check_hdr(raw, API_EV_TOOLTIP_RENDER_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let x: i32 = match get_coord_le(raw, 9u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let y: i32 = match get_coord_le(raw, 13u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let def_f: FoodProperties = match get_food_le(raw, 17u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let mod_f: FoodProperties = match get_food_le(raw, 26u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let canceled: bool = match get_bool(raw, 35u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(TooltipOverlayRenderEvent {
+        item_hash: wire.get_u64_le(raw, 1u64)
+        x
+        y
+        default_food: def_f
+        modified_food: mod_f
+        canceled
+    })
+}
+
+/// Encodes a `TooltipOverlayRenderEvent` subscriber reply (`19` bytes).
+@budget(max_heap_allocs: 0)
+pub fn encode_tooltip_overlay_render_reply(flags: u8, x: i32, y: i32, modified_food: FoodProperties) -> Option<[u8; 19]> {
+    if (flags & (~FLAGS_OVERLAY_ALL)) != 0u8 || !coord_valid(x) || !coord_valid(y) || !api_food_valid(modified_food) {
+        return .None
+    }
+    let out: [u8; 19] = [0u8; 19]
+    out[0u64] = API_VERSION
+    out[1u64] = flags
+    wire.put_i32_le(mut out, 2u64, x)
+    wire.put_i32_le(mut out, 6u64, y)
+    put_food_le(mut out, 10u64, modified_food)
+    .Some(out)
+}
+
+/// Strictly decodes a 19-byte `TooltipOverlayRenderEvent` subscriber reply.
+@budget(max_heap_allocs: 0)
+pub fn decode_tooltip_overlay_render_reply(raw: [u8]) -> Result<FoodOverlayReply, ApiDecodeError> {
+    if check_hdr(raw, API_REPLY_TOOLTIP_RENDER_BYTES) is .Err(e) {
+        return .Err(e)
+    }
+    let flags: u8 = raw[1u64]
+    if (flags & (~FLAGS_OVERLAY_ALL)) != 0u8 {
+        return .Err(.BadFlags)
+    }
+    let x: i32 = match get_coord_le(raw, 2u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let y: i32 = match get_coord_le(raw, 6u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let food: FoodProperties = match get_food_le(raw, 10u64) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(FoodOverlayReply { flags, food, x, y })
+}
+
+// ---------------------------------------------------------------------------
+// Live `Core.service_emit` dispatchers (called only when listener bit is set)
+// ---------------------------------------------------------------------------
+
+/// Emits `FoodValuesEvent` on `appleskin.events.v1` and folds valid subscriber replies
+/// in `(topo_rank, mod_slot)` order. Malformed replies are ignored (fail closed).
+pub fn dispatch_food_values_event(ev: FoodValuesEvent) -> FoodValuesEvent needs { marrow.Core } {
+    let .Some(req) = encode_food_values_event(ev) else {
+        return ev
+    }
+    let out: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.Core.service_emit(api_events_topic_hash(), API_EV_FOOD_VALUES, req, mut out)
+    if n <= 0i64 || n.to_u64() > out.len() {
+        return ev
+    }
+    let res: FoodValuesEvent = ev
+    let buf: [u8] = out[0u64..n.to_u64()]
+    let cur: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < 256u32 {
+        let .Some((_slot, start, end)) = marrow.decode_service_emit_next(buf, mut cur) else {
+            break
+        }
+        if decode_food_values_reply(buf[start..end]) is .Ok(mod_f) {
+            res.modified_food = mod_f
+        }
+        seen += 1u32
+    }
+    res
+}
+
+/// Emits `ExhaustionOverlayEvent` on `appleskin.events.v1` and folds valid replies.
+pub fn dispatch_exhaustion_overlay_event(ev: ExhaustionOverlayEvent) -> ExhaustionOverlayEvent needs { marrow.Core } {
+    let .Some(req) = encode_exhaustion_overlay_event(ev) else {
+        return ev
+    }
+    let out: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.Core.service_emit(api_events_topic_hash(), API_EV_EXHAUSTION_OVERLAY, req, mut out)
+    if n <= 0i64 || n.to_u64() > out.len() {
+        return ev
+    }
+    let res: ExhaustionOverlayEvent = ev
+    let buf: [u8] = out[0u64..n.to_u64()]
+    let cur: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < 256u32 {
+        let .Some((_slot, start, end)) = marrow.decode_service_emit_next(buf, mut cur) else {
+            break
+        }
+        if decode_exhaustion_overlay_reply(buf[start..end]) is .Ok(r) {
+            if (r.flags & API_REPLY_FLAG_CANCEL) != 0u8 { res.canceled = true }
+            if (r.flags & API_REPLY_FLAG_SET_VALUE) != 0u8 { res.exhaustion = r.value }
+            if (r.flags & API_REPLY_FLAG_SET_POS) != 0u8 {
+                res.x = r.x
+                res.y = r.y
+            }
+        }
+        seen += 1u32
+    }
+    res
+}
+
+/// Emits `SaturationOverlayEvent` on `appleskin.events.v1` and folds valid replies.
+pub fn dispatch_saturation_overlay_event(ev: SaturationOverlayEvent) -> SaturationOverlayEvent needs { marrow.Core } {
+    let .Some(req) = encode_saturation_overlay_event(ev) else {
+        return ev
+    }
+    let out: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.Core.service_emit(api_events_topic_hash(), API_EV_SATURATION_OVERLAY, req, mut out)
+    if n <= 0i64 || n.to_u64() > out.len() {
+        return ev
+    }
+    let res: SaturationOverlayEvent = ev
+    let buf: [u8] = out[0u64..n.to_u64()]
+    let cur: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < 256u32 {
+        let .Some((_slot, start, end)) = marrow.decode_service_emit_next(buf, mut cur) else {
+            break
+        }
+        if decode_saturation_overlay_reply(buf[start..end]) is .Ok(r) {
+            if (r.flags & API_REPLY_FLAG_CANCEL) != 0u8 { res.canceled = true }
+            if (r.flags & API_REPLY_FLAG_SET_VALUE) != 0u8 { res.saturation_level = r.value }
+            if (r.flags & API_REPLY_FLAG_SET_POS) != 0u8 {
+                res.x = r.x
+                res.y = r.y
+            }
+        }
+        seen += 1u32
+    }
+    res
+}
+
+/// Emits `HungerRestoredOverlayEvent` on `appleskin.events.v1` and folds valid replies.
+pub fn dispatch_hunger_restored_overlay_event(ev: HungerRestoredOverlayEvent) -> HungerRestoredOverlayEvent needs { marrow.Core } {
+    let .Some(req) = encode_hunger_restored_overlay_event(ev) else {
+        return ev
+    }
+    let out: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.Core.service_emit(api_events_topic_hash(), API_EV_HUNGER_RESTORED_OVERLAY, req, mut out)
+    if n <= 0i64 || n.to_u64() > out.len() {
+        return ev
+    }
+    let res: HungerRestoredOverlayEvent = ev
+    let buf: [u8] = out[0u64..n.to_u64()]
+    let cur: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < 256u32 {
+        let .Some((_slot, start, end)) = marrow.decode_service_emit_next(buf, mut cur) else {
+            break
+        }
+        if decode_hunger_restored_overlay_reply(buf[start..end]) is .Ok(r) {
+            if (r.flags & API_REPLY_FLAG_CANCEL) != 0u8 { res.canceled = true }
+            if (r.flags & API_REPLY_FLAG_SET_VALUE) != 0u8 { res.food = r.food }
+            if (r.flags & API_REPLY_FLAG_SET_POS) != 0u8 {
+                res.x = r.x
+                res.y = r.y
+            }
+        }
+        seen += 1u32
+    }
+    res
+}
+
+/// Emits `HealthRestoredOverlayEvent` on `appleskin.events.v1` and folds valid replies.
+pub fn dispatch_health_restored_overlay_event(ev: HealthRestoredOverlayEvent) -> HealthRestoredOverlayEvent needs { marrow.Core } {
+    let .Some(req) = encode_health_restored_overlay_event(ev) else {
+        return ev
+    }
+    let out: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.Core.service_emit(api_events_topic_hash(), API_EV_HEALTH_RESTORED_OVERLAY, req, mut out)
+    if n <= 0i64 || n.to_u64() > out.len() {
+        return ev
+    }
+    let res: HealthRestoredOverlayEvent = ev
+    let buf: [u8] = out[0u64..n.to_u64()]
+    let cur: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < 256u32 {
+        let .Some((_slot, start, end)) = marrow.decode_service_emit_next(buf, mut cur) else {
+            break
+        }
+        if decode_health_restored_overlay_reply(buf[start..end]) is .Ok(r) {
+            if (r.flags & API_REPLY_FLAG_CANCEL) != 0u8 { res.canceled = true }
+            if (r.flags & API_REPLY_FLAG_SET_VALUE) != 0u8 { res.modified_health = r.value }
+            if (r.flags & API_REPLY_FLAG_SET_POS) != 0u8 {
+                res.x = r.x
+                res.y = r.y
+            }
+        }
+        seen += 1u32
+    }
+    res
+}
+
+/// Emits `TooltipOverlayPreEvent` on `appleskin.events.v1` and folds valid replies.
+pub fn dispatch_tooltip_overlay_pre_event(ev: TooltipOverlayPreEvent) -> TooltipOverlayPreEvent needs { marrow.Core } {
+    let .Some(req) = encode_tooltip_overlay_pre_event(ev) else {
+        return ev
+    }
+    let out: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.Core.service_emit(api_events_topic_hash(), API_EV_TOOLTIP_OVERLAY_PRE, req, mut out)
+    if n <= 0i64 || n.to_u64() > out.len() {
+        return ev
+    }
+    let res: TooltipOverlayPreEvent = ev
+    let buf: [u8] = out[0u64..n.to_u64()]
+    let cur: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < 256u32 {
+        let .Some((_slot, start, end)) = marrow.decode_service_emit_next(buf, mut cur) else {
+            break
+        }
+        if decode_tooltip_overlay_pre_reply(buf[start..end]) is .Ok(r) {
+            if (r.flags & API_REPLY_FLAG_CANCEL) != 0u8 { res.canceled = true }
+            if (r.flags & API_REPLY_FLAG_SET_VALUE) != 0u8 { res.modified_food = r.modified_food }
+        }
+        seen += 1u32
+    }
+    res
+}
+
+/// Emits `TooltipOverlayRenderEvent` on `appleskin.events.v1` and folds valid replies.
+pub fn dispatch_tooltip_overlay_render_event(ev: TooltipOverlayRenderEvent) -> TooltipOverlayRenderEvent needs { marrow.Core } {
+    let .Some(req) = encode_tooltip_overlay_render_event(ev) else {
+        return ev
+    }
+    let out: [u8; 2048] = [0u8; 2048]
+    let n: i64 = marrow.Core.service_emit(api_events_topic_hash(), API_EV_TOOLTIP_OVERLAY_RENDER, req, mut out)
+    if n <= 0i64 || n.to_u64() > out.len() {
+        return ev
+    }
+    let res: TooltipOverlayRenderEvent = ev
+    let buf: [u8] = out[0u64..n.to_u64()]
+    let cur: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < 256u32 {
+        let .Some((_slot, start, end)) = marrow.decode_service_emit_next(buf, mut cur) else {
+            break
+        }
+        if decode_tooltip_overlay_render_reply(buf[start..end]) is .Ok(r) {
+            if (r.flags & API_REPLY_FLAG_CANCEL) != 0u8 { res.canceled = true }
+            if (r.flags & API_REPLY_FLAG_SET_VALUE) != 0u8 { res.modified_food = r.food }
+            if (r.flags & API_REPLY_FLAG_SET_POS) != 0u8 {
+                res.x = r.x
+                res.y = r.y
+            }
+        }
+        seen += 1u32
+    }
+    res
+}
+
+// ---------------------------------------------------------------------------
+// `appleskin.api.v1` synchronous service handler
+// ---------------------------------------------------------------------------
+
+/// Handles an inbound `Core.service_call` for `appleskin.api.v1`.
+/// Returns an empty `Vec<u8>` for unrecognized `service_hash` values.
+pub fn handle_api_service_call(
+    caller_slot: u32,
+    caller_caps: u64,
+    service_hash: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> needs { marrow.Core, marrow.WorldRead } {
+    if service_hash != api_service_hash() {
+        return Vec.new<u8>()
+    }
+    if op == API_OP_VERSION {
+        if req.len() != 0u64 {
+            return api_error_resp(API_STATUS_BAD_REQ)
+        }
+        return api_mask_resp(API_EV_MASK_ALL)
+    }
+    if op == API_OP_REGISTER_LISTENER || op == API_OP_UNREGISTER_LISTENER {
+        let .Ok(mask) = decode_listener_mask_req(req) else {
+            return api_error_resp(API_STATUS_BAD_REQ)
+        }
+        let .Some(lease) = claim_state() else {
+            return api_error_resp(API_STATUS_BUSY)
+        }
+        defer release_state(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        let res: Result<u32, u8> = if op == API_OP_REGISTER_LISTENER {
+            sl[0u64].api_listeners.register(caller_slot, mask)
+        } else {
+            sl[0u64].api_listeners.unregister(caller_slot, mask)
+        }
+        match res {
+            .Ok(slot_mask) => {
+                if (mask & API_EV_MASK_FOOD_VALUES) != 0u32 {
+                    sl[0u64].held_food.reset()
+                }
+                return api_mask_resp(slot_mask)
+            },
+            .Err(status) => return api_error_resp(status),
+        }
+    }
+    if op == API_OP_QUERY_FOOD_VALUES {
+        if !marrow.service_caller_has_cap(caller_caps, marrow.CALLER_CAP_WORLD_READ) {
+            return api_error_resp(API_STATUS_DENIED)
+        }
+        let .Ok((player_id, item_hash, meta_id)) = decode_query_food_req(req) else {
+            return api_error_resp(API_STATUS_BAD_REQ)
+        }
+        let listener_mask: u32 = match try_claim_state() {
+            .Some(lease) => {
+                let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+                let m: u32 = sl[0u64].api_listeners.active_mask()
+                release_state(move lease)
+                m
+            },
+            .None => 0u32,
+        }
+        let .Some(q) = query_stack_food_with_events(item_hash, meta_id, player_id, listener_mask) else {
+            return api_error_resp(API_STATUS_NOT_FOUND)
+        }
+        if !api_food_valid(q.default_food) || !api_food_valid(q.modified_food) {
+            return api_error_resp(API_STATUS_NOT_FOUND)
+        }
+        return api_query_food_resp(q.default_food, q.modified_food)
+    }
+    api_error_resp(API_STATUS_BAD_REQ)
 }

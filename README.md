@@ -46,7 +46,8 @@ Settings live in `<game_dir>/config/appleskin.bcfg`:
 ## Capabilities & Requirements
 
 - **Minecraft:** `26.4.1` (standalone vanilla, no other mod loader)
-- **Marrow:** `v0.3.8+` (`sdk: "^0.3.8"`, verified on `v0.3.9` / `40b25370`)
+- **Marrow:** `v0.3.10+` (`sdk: "^0.3.10"`, verified on `v0.3.22`)
+- **Cross-mod API:** `provides: ["appleskin.api.v1"]` (`has_services: true`) and `appleskin.events.v1` topic (see [api.blood](api.blood) and [PARITY.md](PARITY.md))
 - **Capabilities (minimal, no `WorldWrite`, no `Render`, no host caps):** `WorldRead`, `Input`, `Hud`, `Assets`, `Net`, `Save`
 
 ## Development

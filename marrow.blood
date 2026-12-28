@@ -5,7 +5,7 @@ Mod {
     name: "AppleSkin (Unofficial Marrow Port)"
     version: "0.0.2"
     side: .Both
-    sdk: "^0.3.8"
+    sdk: "^0.3.10"
     mc: ["26.4.1"]
     license: "Unlicense"
     description: "Adds food-related HUD improvements: food-value tooltips, saturation overlay, exhaustion underlay, held-food hunger and health previews, and F3 food stats. Unofficial Marrow port of squeek502/AppleSkin (v3.0.10)."
@@ -26,6 +26,8 @@ Mod {
     ]
     namespaces: ["appleskin"]
     has_config_screen: true
+    has_services: true
+    provides: ["appleskin.api.v1"]
     caps: [.WorldRead, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [
         .Init,

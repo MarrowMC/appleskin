@@ -1,0 +1,641 @@
+namespace appleskin
+
+priv fn must_reg_req(mask: u32) -> [u8; 5] {
+    match encode_listener_mask_req(mask) {
+        .Some(b) => b,
+        .None => [0u8; 5],
+    }
+}
+
+priv fn api_test_setup_player_with_steak(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    h_steak: u64,
+    food: u32,
+    sat: f32,
+    hp: f32,
+) {
+    let no_eff: [marrow.ItemConsumeEffect; 0] = []
+    marrow.sim_set_item_food(sim, h_steak, 0u32, make_food_info(8i32, 12.8f32, 0u32), no_eff)
+    let _eid: ai.EntityId = marrow.sim_add_player(sim, 0u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_player_exhaustion(sim, 0u32, .Some(2.0f32))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let v: marrow.PlayerVitals = make_survival_vitals(food, sat, hp)
+        s.local_player_vitals = .Some(v)
+        s.players[0u64].vitals = .Some(v)
+        s.players[0u64].inv[0u64] = make_stack(h_steak, 0u32, 1i64)
+        let wi: marrow.WorldInfo = marrow.world_info_empty()
+        wi.difficulty = marrow.DIFFICULTY_NORMAL
+        s.world_info.push(marrow.SimWorldInfoEntry { dim: 0i32, info: wi })
+    })
+}
+
+priv fn clear_topic_replies(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.service_bus.topic_replies.clear()
+        s.service_bus.calls.clear()
+    })
+}
+
+test "api_codecs_roundtrip_all_seven_events_and_service_frames" {
+    assert api_service_hash() == marrow.service_hash("appleskin.api.v1")
+    assert api_events_topic_hash() == marrow.service_hash("appleskin.events.v1")
+    assert api_service_hash() != api_events_topic_hash()
+
+    // Listener mask and query food service frames.
+    let .Some(mreq) = encode_listener_mask_req(API_EV_MASK_ALL) else { assert false; return }
+    assert decode_listener_mask_req(mreq) == .Ok(API_EV_MASK_ALL)
+    assert encode_listener_mask_req(0u32) is .None
+    assert encode_listener_mask_req(API_EV_MASK_ALL | 0x80u32) is .None
+
+    let qreq: [u8; 17] = encode_query_food_req(7u32, 0x0123_4567_89AB_CDEFu64, 42u32)
+    assert decode_query_food_req(qreq) == .Ok((7u32, 0x0123_4567_89AB_CDEFu64, 42u32))
+
+    let def_f: FoodProperties = FoodProperties { nutrition: 8i32, saturation: 12.8f32, can_always_eat: false }
+    let neg_f: FoodProperties = FoodProperties { nutrition: 0i32, saturation: -4.5f32, can_always_eat: true }
+    let neg_zero_f: FoodProperties = FoodProperties {
+        nutrition: 1024i32
+        saturation: std.f32.from_bits(0x8000_0000u32)
+        can_always_eat: false
+    }
+
+    // 1. FoodValuesEvent + reply (also verifies -0.0 -> +0.0 normalization).
+    let fv: FoodValuesEvent = FoodValuesEvent {
+        player_id: 9u32, item_hash: 0xDEAD_BEEF_CAFE_BABEu64, meta_id: 3u32, default_food: def_f, modified_food: neg_f,
+    }
+    let .Some(fv_b) = encode_food_values_event(fv) else { assert false; return }
+    assert decode_food_values_event(fv_b) == .Ok(fv)
+    let .Some(fvr_b) = encode_food_values_reply(neg_zero_f) else { assert false; return }
+    let .Ok(fvr) = decode_food_values_reply(fvr_b) else { assert false; return }
+    assert fvr.nutrition == 1024i32 && fvr.saturation.to_bits() == 0u32 && !fvr.can_always_eat
+
+    // 2. ExhaustionOverlayEvent + reply.
+    let ex: ExhaustionOverlayEvent = ExhaustionOverlayEvent { exhaustion: 3.25f32, x: -120i32, y: 16384i32, canceled: true }
+    let .Some(ex_b) = encode_exhaustion_overlay_event(ex) else { assert false; return }
+    assert decode_exhaustion_overlay_event(ex_b) == .Ok(ex)
+    let .Some(exr_b) = encode_exhaustion_overlay_reply(API_REPLY_FLAG_CANCEL | API_REPLY_FLAG_SET_POS, 1.5f32, -16384i32, 42i32) else {
+        assert false; return
+    }
+    assert decode_exhaustion_overlay_reply(exr_b) == .Ok(ScalarOverlayReply {
+        flags: API_REPLY_FLAG_CANCEL | API_REPLY_FLAG_SET_POS, value: 1.5f32, x: -16384i32, y: 42i32,
+    })
+
+    // 3. SaturationOverlayEvent + reply.
+    let sa: SaturationOverlayEvent = SaturationOverlayEvent { saturation_level: 1024.0f32, x: 411i32, y: 321i32, canceled: false }
+    let .Some(sa_b) = encode_saturation_overlay_event(sa) else { assert false; return }
+    assert decode_saturation_overlay_event(sa_b) == .Ok(sa)
+    let .Some(sar_b) = encode_saturation_overlay_reply(API_REPLY_FLAG_SET_VALUE, 6.0f32, 0i32, 0i32) else { assert false; return }
+    assert decode_saturation_overlay_reply(sar_b) == .Ok(ScalarOverlayReply {
+        flags: API_REPLY_FLAG_SET_VALUE, value: 6.0f32, x: 0i32, y: 0i32,
+    })
+
+    // 4. HungerRestoredOverlayEvent + reply.
+    let hr: HungerRestoredOverlayEvent = HungerRestoredOverlayEvent {
+        current_food_level: 14i32, item_hash: 99u64, food: def_f, x: 411i32, y: 321i32, canceled: false,
+    }
+    let .Some(hr_b) = encode_hunger_restored_overlay_event(hr) else { assert false; return }
+    assert decode_hunger_restored_overlay_event(hr_b) == .Ok(hr)
+    let .Some(hrr_b) = encode_hunger_restored_overlay_reply(API_REPLY_FLAG_SET_VALUE | API_REPLY_FLAG_SET_POS, neg_f, 400i32, 300i32) else {
+        assert false; return
+    }
+    assert decode_hunger_restored_overlay_reply(hrr_b) == .Ok(FoodOverlayReply {
+        flags: API_REPLY_FLAG_SET_VALUE | API_REPLY_FLAG_SET_POS, food: neg_f, x: 400i32, y: 300i32,
+    })
+
+    // 5. HealthRestoredOverlayEvent + reply.
+    let hp: HealthRestoredOverlayEvent = HealthRestoredOverlayEvent {
+        modified_health: 2048.0f32, item_hash: 101u64, food: def_f, x: 229i32, y: 321i32, canceled: true,
+    }
+    let .Some(hp_b) = encode_health_restored_overlay_event(hp) else { assert false; return }
+    assert decode_health_restored_overlay_event(hp_b) == .Ok(hp)
+    let .Some(hpr_b) = encode_health_restored_overlay_reply(API_REPLY_FLAG_SET_VALUE, 16.5f32, 10i32, -10i32) else {
+        assert false; return
+    }
+    assert decode_health_restored_overlay_reply(hpr_b) == .Ok(ScalarOverlayReply {
+        flags: API_REPLY_FLAG_SET_VALUE, value: 16.5f32, x: 10i32, y: -10i32,
+    })
+
+    // 6. TooltipOverlayPreEvent + reply.
+    let tp: TooltipOverlayPreEvent = TooltipOverlayPreEvent {
+        item_hash: 55u64, default_food: def_f, modified_food: neg_f, canceled: false,
+    }
+    let .Some(tp_b) = encode_tooltip_overlay_pre_event(tp) else { assert false; return }
+    assert decode_tooltip_overlay_pre_event(tp_b) == .Ok(tp)
+    let .Some(tpr_b) = encode_tooltip_overlay_pre_reply(API_REPLY_FLAG_CANCEL | API_REPLY_FLAG_SET_VALUE, def_f) else {
+        assert false; return
+    }
+    assert decode_tooltip_overlay_pre_reply(tpr_b) == .Ok(TooltipPreReply {
+        flags: API_REPLY_FLAG_CANCEL | API_REPLY_FLAG_SET_VALUE, modified_food: def_f,
+    })
+
+    // 7. TooltipOverlayRenderEvent + reply.
+    let tr: TooltipOverlayRenderEvent = TooltipOverlayRenderEvent {
+        item_hash: 77u64, x: -4i32, y: 8i32, default_food: def_f, modified_food: neg_f, canceled: true,
+    }
+    let .Some(tr_b) = encode_tooltip_overlay_render_event(tr) else { assert false; return }
+    assert decode_tooltip_overlay_render_event(tr_b) == .Ok(tr)
+    let .Some(trr_b) = encode_tooltip_overlay_render_reply(API_REPLY_FLAG_SET_POS, 5i32, -2i32, def_f) else {
+        assert false; return
+    }
+    assert decode_tooltip_overlay_render_reply(trr_b) == .Ok(FoodOverlayReply {
+        flags: API_REPLY_FLAG_SET_POS, food: def_f, x: 5i32, y: -2i32,
+    })
+}
+
+test "api_codecs_reject_malformed_nan_inf_and_out_of_range" {
+    let nan: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let pinf: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let ninf: f32 = std.f32.from_bits(0xFF80_0000u32)
+
+    // Encoders reject invalid inputs.
+    assert encode_food_values_reply(FoodProperties { nutrition: -1i32, saturation: 0.0f32, can_always_eat: false }) is .None
+    assert encode_food_values_reply(FoodProperties { nutrition: 1025i32, saturation: 0.0f32, can_always_eat: false }) is .None
+    assert encode_food_values_reply(FoodProperties { nutrition: 4i32, saturation: nan, can_always_eat: false }) is .None
+    assert encode_food_values_reply(FoodProperties { nutrition: 4i32, saturation: pinf, can_always_eat: false }) is .None
+    assert encode_food_values_reply(FoodProperties { nutrition: 4i32, saturation: ninf, can_always_eat: false }) is .None
+    assert encode_food_values_reply(FoodProperties { nutrition: 4i32, saturation: -1024.5f32, can_always_eat: false }) is .None
+    assert encode_food_values_reply(FoodProperties { nutrition: 4i32, saturation: 1024.5f32, can_always_eat: false }) is .None
+    assert encode_saturation_overlay_reply(API_REPLY_FLAG_SET_VALUE, -0.1f32, 0i32, 0i32) is .None
+    assert encode_exhaustion_overlay_reply(API_REPLY_FLAG_SET_VALUE, 1024.1f32, 0i32, 0i32) is .None
+    assert encode_health_restored_overlay_reply(API_REPLY_FLAG_SET_VALUE, 2048.5f32, 0i32, 0i32) is .None
+    assert encode_exhaustion_overlay_reply(API_REPLY_FLAG_SET_POS, 0.0f32, 16385i32, 0i32) is .None
+    assert encode_exhaustion_overlay_reply(API_REPLY_FLAG_SET_POS, 0.0f32, 0i32, -16385i32) is .None
+    assert encode_tooltip_overlay_pre_reply(API_REPLY_FLAG_SET_POS, food_properties_empty()) is .None
+
+    // Decoders reject truncated, oversized, wrong version, bad bool, NaN, Inf, bad flags, and bounds.
+    let .Some(good_fvr) = encode_food_values_reply(FoodProperties { nutrition: 4i32, saturation: 2.0f32, can_always_eat: false }) else {
+        assert false; return
+    }
+    assert decode_food_values_reply(good_fvr[0u64..9u64]) == .Err(.BadLength)
+    let long_fvr: [u8; 11] = [1u8; 11]
+    assert decode_food_values_reply(long_fvr) == .Err(.BadLength)
+
+    let bad_ver: [u8; 10] = good_fvr
+    bad_ver[0u64] = 2u8
+    assert decode_food_values_reply(bad_ver) == .Err(.BadVersion)
+
+    let bad_bool: [u8; 10] = good_fvr
+    bad_bool[9u64] = 2u8
+    assert decode_food_values_reply(bad_bool) == .Err(.BadBool)
+
+    let bad_nan: [u8; 10] = good_fvr
+    bad_nan[5u64] = 0x00u8; bad_nan[6u64] = 0x00u8; bad_nan[7u64] = 0xC0u8; bad_nan[8u64] = 0x7Fu8
+    assert decode_food_values_reply(bad_nan) == .Err(.NonFinite)
+
+    let bad_inf: [u8; 10] = good_fvr
+    bad_inf[5u64] = 0x00u8; bad_inf[6u64] = 0x00u8; bad_inf[7u64] = 0x80u8; bad_inf[8u64] = 0xFFu8
+    assert decode_food_values_reply(bad_inf) == .Err(.NonFinite)
+
+    let bad_nut: [u8; 10] = good_fvr
+    bad_nut[1u64] = 0xFFu8; bad_nut[2u64] = 0xFFu8; bad_nut[3u64] = 0xFFu8; bad_nut[4u64] = 0xFFu8
+    assert decode_food_values_reply(bad_nut) == .Err(.OutOfRange)
+
+    // Raw -0.0 in scalar overlay reply normalizes to +0.0; NaN rejected even when SET_VALUE is unset.
+    let .Some(good_exr) = encode_exhaustion_overlay_reply(API_REPLY_FLAG_CANCEL, 0.0f32, 0i32, 0i32) else {
+        assert false; return
+    }
+    let exr_nan: [u8; 14] = good_exr
+    exr_nan[2u64] = 0x01u8; exr_nan[3u64] = 0x00u8; exr_nan[4u64] = 0xC0u8; exr_nan[5u64] = 0x7Fu8
+    assert decode_exhaustion_overlay_reply(exr_nan) == .Err(.NonFinite)
+
+    let exr_flag: [u8; 14] = good_exr
+    exr_flag[1u64] = 0x08u8
+    assert decode_exhaustion_overlay_reply(exr_flag) == .Err(.BadFlags)
+
+    let exr_coord: [u8; 14] = good_exr
+    exr_coord[6u64] = 0x01u8; exr_coord[7u64] = 0x40u8; exr_coord[8u64] = 0x00u8; exr_coord[9u64] = 0x00u8 // 16385
+    assert decode_exhaustion_overlay_reply(exr_coord) == .Err(.OutOfRange)
+
+    let exr_neg0: [u8; 14] = good_exr
+    exr_neg0[5u64] = 0x80u8
+    let .Ok(dec_neg0) = decode_exhaustion_overlay_reply(exr_neg0) else { assert false; return }
+    assert dec_neg0.value.to_bits() == 0u32
+
+    // Tooltip pre reply rejects SET_POS bit.
+    let .Some(good_tpr) = encode_tooltip_overlay_pre_reply(API_REPLY_FLAG_CANCEL, food_properties_empty()) else {
+        assert false; return
+    }
+    let bad_tpr: [u8; 11] = good_tpr
+    bad_tpr[1u64] = API_REPLY_FLAG_SET_POS
+    assert decode_tooltip_overlay_pre_reply(bad_tpr) == .Err(.BadFlags)
+
+    // Mask response decoder rejects 2-byte OK and unknown mask bits.
+    let bad_ok2: [u8; 2] = [API_STATUS_OK, API_VERSION]
+    assert decode_mask_resp(bad_ok2) == .Err(.BadLength)
+    let err2: [u8; 2] = [API_STATUS_FULL, API_VERSION]
+    assert decode_mask_resp(err2) == .Ok((API_STATUS_FULL, 0u32))
+    let bad_mask6: [u8; 6] = [API_STATUS_OK, API_VERSION, 0x80u8, 0u8, 0u8, 0u8]
+    assert decode_mask_resp(bad_mask6) == .Err(.BadFlags)
+}
+
+test "api_listener_table_isolation_slot_zero_and_capacity" {
+    let t: ApiListenerTable = ApiListenerTable.new()
+    assert t.active_mask() == 0u32 && t.count() == 0u32
+
+    // Slot 0 is valid and isolated from slot 5.
+    assert t.register(0u32, API_EV_MASK_FOOD_VALUES) == .Ok(API_EV_MASK_FOOD_VALUES)
+    assert t.register(0u32, API_EV_MASK_SATURATION_OVERLAY) == .Ok(API_EV_MASK_FOOD_VALUES | API_EV_MASK_SATURATION_OVERLAY)
+    assert t.register(5u32, API_EV_MASK_FOOD_VALUES) == .Ok(API_EV_MASK_FOOD_VALUES)
+    assert t.count() == 2u32
+    assert t.slot_mask(0u32) == (API_EV_MASK_FOOD_VALUES | API_EV_MASK_SATURATION_OVERLAY)
+
+    // Unregistering slot 0's FOOD_VALUES leaves slot 5's FOOD_VALUES active.
+    assert t.unregister(0u32, API_EV_MASK_FOOD_VALUES) == .Ok(API_EV_MASK_SATURATION_OVERLAY)
+    assert t.has_listener(API_EV_MASK_FOOD_VALUES)
+    assert t.has_listener(API_EV_MASK_SATURATION_OVERLAY)
+    assert t.count() == 2u32
+
+    // Unregistering slot 0 completely frees its entry; slot 5 stays active.
+    assert t.unregister(0u32, API_EV_MASK_ALL) == .Ok(0u32)
+    assert t.count() == 1u32
+    assert !t.has_listener(API_EV_MASK_SATURATION_OVERLAY)
+    assert t.has_listener(API_EV_MASK_FOOD_VALUES)
+
+    // Unregistering an unknown slot is an idempotent no-op.
+    assert t.unregister(999u32, API_EV_MASK_ALL) == .Ok(0u32)
+    assert t.register(999u32, 0u32) == .Err(API_STATUS_BAD_REQ)
+    assert t.unregister(999u32, 0x100u32) == .Err(API_STATUS_BAD_REQ)
+
+    // Fill to MAX_API_LISTENERS (64), verify 65th fails closed with API_STATUS_FULL, then reuse freed slot.
+    t.clear()
+    let i: u32 = 0u32
+    while i < 64u32 {
+        assert t.register(100u32 + i, API_EV_MASK_EXHAUSTION_OVERLAY) == .Ok(API_EV_MASK_EXHAUSTION_OVERLAY)
+        i += 1u32
+    }
+    assert t.count() == 64u32
+    assert t.register(999u32, API_EV_MASK_EXHAUSTION_OVERLAY) == .Err(API_STATUS_FULL)
+    // Updating an already-registered slot still succeeds at capacity.
+    assert t.register(100u32, API_EV_MASK_FOOD_VALUES) == .Ok(API_EV_MASK_EXHAUSTION_OVERLAY | API_EV_MASK_FOOD_VALUES)
+    assert t.unregister(110u32, API_EV_MASK_ALL) == .Ok(0u32)
+    assert t.register(999u32, API_EV_MASK_EXHAUSTION_OVERLAY) == .Ok(API_EV_MASK_EXHAUSTION_OVERLAY)
+    assert t.count() == 64u32
+}
+
+test "sim_api_on_service_call_version_register_query_and_errors" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let svc: u64 = api_service_hash()
+    let topic: u64 = api_events_topic_hash()
+    let h_steak: u64 = prim.id_hash_full("minecraft:cooked_beef")
+    let h_stone: u64 = prim.id_hash_full("minecraft:stone")
+    let no_eff: [marrow.ItemConsumeEffect; 0] = []
+    marrow.sim_set_item_food(sim, h_steak, 0u32, make_food_info(8i32, 12.8f32, 0u32), no_eff)
+
+    let empty: [u8; 0] = []
+    let one: [u8; 1] = [0u8]
+    provide { marrow.SimHost(sim) } {
+        on_init()
+
+        // Unknown service hash -> empty reply.
+        assert on_service_call(2u32, marrow.CALLER_CAP_CORE, 0x1234u64, API_OP_VERSION, empty).len() == 0u64
+
+        // API_OP_VERSION ok and bad length.
+        let vr: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_CORE, svc, API_OP_VERSION, empty)
+        assert decode_mask_resp(vr.view_of()) == .Ok((API_STATUS_OK, API_EV_MASK_ALL))
+        let vb: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_CORE, svc, API_OP_VERSION, one)
+        assert decode_mask_resp(vb.view_of()) == .Ok((API_STATUS_BAD_REQ, 0u32))
+
+        // Unknown opcode.
+        let uo: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_CORE, svc, 99u16, empty)
+        assert decode_mask_resp(uo.view_of()) == .Ok((API_STATUS_BAD_REQ, 0u32))
+
+        // Register two slots; verify world load preserves registrations and unregister isolates slots.
+        let r2: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_CORE, svc, API_OP_REGISTER_LISTENER, must_reg_req(API_EV_MASK_FOOD_VALUES))
+        assert decode_mask_resp(r2.view_of()) == .Ok((API_STATUS_OK, API_EV_MASK_FOOD_VALUES))
+        let r3: Vec<u8> = on_service_call(3u32, marrow.CALLER_CAP_CORE, svc, API_OP_REGISTER_LISTENER, must_reg_req(API_EV_MASK_FOOD_VALUES | API_EV_MASK_EXHAUSTION_OVERLAY))
+        assert decode_mask_resp(r3.view_of()) == .Ok((API_STATUS_OK, API_EV_MASK_FOOD_VALUES | API_EV_MASK_EXHAUSTION_OVERLAY))
+
+        on_world_load()
+        let u2: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_CORE, svc, API_OP_UNREGISTER_LISTENER, must_reg_req(API_EV_MASK_ALL))
+        assert decode_mask_resp(u2.view_of()) == .Ok((API_STATUS_OK, 0u32))
+
+        // Busy state lease returns API_STATUS_BUSY without trapping.
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let busy: Vec<u8> = on_service_call(4u32, marrow.CALLER_CAP_CORE, svc, API_OP_REGISTER_LISTENER, must_reg_req(API_EV_MASK_FOOD_VALUES))
+        assert decode_mask_resp(busy.view_of()) == .Ok((API_STATUS_BUSY, 0u32))
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert sl[0u64].api_listeners.active_mask() == (API_EV_MASK_FOOD_VALUES | API_EV_MASK_EXHAUSTION_OVERLAY)
+        release_state(move lease)
+
+        // API_OP_QUERY_FOOD_VALUES enforces CALLER_CAP_WORLD_READ.
+        let q_steak: [u8; 17] = encode_query_food_req(0u32, h_steak, 0u32)
+        let denied: Vec<u8> = on_service_call(4u32, marrow.CALLER_CAP_CORE, svc, API_OP_QUERY_FOOD_VALUES, q_steak)
+        assert decode_mask_resp(denied.view_of()) == .Ok((API_STATUS_DENIED, 0u32))
+
+        let wr_caps: u64 = marrow.CALLER_CAP_CORE | marrow.CALLER_CAP_WORLD_READ
+        let q_bad: Vec<u8> = on_service_call(4u32, wr_caps, svc, API_OP_QUERY_FOOD_VALUES, one)
+        assert decode_mask_resp(q_bad.view_of()) == .Ok((API_STATUS_BAD_REQ, 0u32))
+
+        let q_stone: [u8; 17] = encode_query_food_req(0u32, h_stone, 0u32)
+        let nf: Vec<u8> = on_service_call(4u32, wr_caps, svc, API_OP_QUERY_FOOD_VALUES, q_stone)
+        assert decode_mask_resp(nf.view_of()) == .Ok((API_STATUS_NOT_FOUND, 0u32))
+    }
+
+    // With slot 3 registered for FOOD_VALUES, QUERY_FOOD_VALUES returns the modified food.
+    let mod_f: FoodProperties = FoodProperties { nutrition: 3i32, saturation: 1.5f32, can_always_eat: true }
+    let .Some(rep) = encode_food_values_reply(mod_f) else { assert false; return }
+    marrow.sim_add_topic_reply(sim, topic, 3u32, API_EV_FOOD_VALUES, rep)
+
+    provide { marrow.SimHost(sim) } {
+        let wr_caps: u64 = marrow.CALLER_CAP_CORE | marrow.CALLER_CAP_WORLD_READ
+        let q_steak: [u8; 17] = encode_query_food_req(0u32, h_steak, 0u32)
+        let ok: Vec<u8> = on_service_call(4u32, wr_caps, svc, API_OP_QUERY_FOOD_VALUES, q_steak)
+        let .Ok((df, mf)) = decode_query_food_resp(ok.view_of()) else { assert false; return }
+        assert df == FoodProperties { nutrition: 8i32, saturation: 12.8f32, can_always_eat: false }
+        assert mf == mod_f
+    }
+}
+
+test "sim_api_zero_emit_fast_path_and_food_values_ordering" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let svc: u64 = api_service_hash()
+    let topic: u64 = api_events_topic_hash()
+    let h_steak: u64 = prim.id_hash_full("minecraft:cooked_beef")
+    api_test_setup_player_with_steak(sim, h_steak, 14u32, 2.0f32, 10.0f32)
+
+    // Seed a canned reply BEFORE any listener registers: must NOT be emitted or applied.
+    let .Some(rep_two) = encode_food_values_reply(FoodProperties { nutrition: 2i32, saturation: 0.0f32, can_always_eat: false }) else {
+        assert false; return
+    }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_FOOD_VALUES, rep_two)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let t: u32 = 0u32
+        while t < 8u32 { on_client_tick(); t += 1u32 }
+    }
+
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_PRE_FOOD, 8i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_POST_FOOD, 8i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    let hp_ctx: marrow.HudPhaseContext = make_food_phase_ctx(marrow.HUD_PHASE_POST_HEALTH, 8i32, 229i32, 321i32)
+    hp_ctx.health = 10i32; hp_ctx.display_health = 10i32
+    marrow.sim_set_hud_phase_context(sim, .Some(hp_ctx))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, 0u32, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.service_bus.calls.len() == 0u64
+        // 1 exhaustion + 14 POST_FOOD + 10 POST_HEALTH = 25 (unmodified steak).
+        assert s.hud_phase_draws.len() == 25u64
+        s.hud_phase_draws.clear()
+    })
+
+    // Register slot 2 for FOOD_VALUES; also add a malformed NaN reply from slot 3 and a valid (4, 0.0) reply from slot 4.
+    let bad_nan: [u8; 10] = [API_VERSION, 1u8, 0u8, 0u8, 0u8, 0x00u8, 0x00u8, 0xC0u8, 0x7Fu8, 0u8]
+    let .Some(rep_four) = encode_food_values_reply(FoodProperties { nutrition: 4i32, saturation: 0.0f32, can_always_eat: true }) else {
+        assert false; return
+    }
+    marrow.sim_add_topic_reply(sim, topic, 3u32, API_EV_FOOD_VALUES, bad_nan)
+    marrow.sim_add_topic_reply(sim, topic, 4u32, API_EV_FOOD_VALUES, rep_four)
+
+    // Registering invalidates HeldFoodCache even on the exact same gui_tick (8).
+    provide { marrow.SimHost(sim) } {
+        let _r: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_CORE, svc, API_OP_REGISTER_LISTENER, must_reg_req(API_EV_MASK_FOOD_VALUES))
+    }
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_POST_FOOD, 8i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.service_bus.calls.len() == 1u64
+        assert s.service_bus.calls[0u64].is_emit
+        assert s.service_bus.calls[0u64].op == API_EV_FOOD_VALUES
+        // Slot 4 wins: cur sat 2.0 (1) + food 14->18 (2 shanks * 2 = 4) + 0 gained sat = 5 draws.
+        assert s.hud_phase_draws.len() == 5u64
+        s.hud_phase_draws.clear()
+        // At full hunger (20), modified can_always_eat=true keeps steak selectable for held-food resolution.
+        let full_v: marrow.PlayerVitals = make_survival_vitals(20u32, 2.0f32, 20.0f32)
+        s.local_player_vitals = .Some(full_v)
+        s.players[0u64].vitals = .Some(full_v)
+    })
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_POST_FOOD, 9i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } {
+        on_hud_phase()
+        let .Some(lease) = try_claim_state() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        assert sl[0u64].held_food.result is .Some(_)
+        release_state(move lease)
+    }
+}
+
+test "sim_api_hud_overlay_events_customize_cancel_and_sticky_order" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let svc: u64 = api_service_hash()
+    let topic: u64 = api_events_topic_hash()
+    let h_steak: u64 = prim.id_hash_full("minecraft:cooked_beef")
+    api_test_setup_player_with_steak(sim, h_steak, 14u32, 2.0f32, 10.0f32)
+
+    let hud_mask: u32 = API_EV_MASK_EXHAUSTION_OVERLAY
+        | API_EV_MASK_SATURATION_OVERLAY
+        | API_EV_MASK_HUNGER_RESTORED_OVERLAY
+        | API_EV_MASK_HEALTH_RESTORED_OVERLAY
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let t: u32 = 0u32
+        while t < 8u32 { on_client_tick(); t += 1u32 }
+        let _r: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_CORE, svc, API_OP_REGISTER_LISTENER, must_reg_req(hud_mask))
+    }
+
+    // 1. Exhaustion: slot 2 sets pos (400, 310), slot 3 sets value 4.0 (width 81 -> x = 319).
+    let .Some(ex_pos) = encode_exhaustion_overlay_reply(API_REPLY_FLAG_SET_POS, 0.0f32, 400i32, 310i32) else { assert false; return }
+    let .Some(ex_val) = encode_exhaustion_overlay_reply(API_REPLY_FLAG_SET_VALUE, 4.0f32, 0i32, 0i32) else { assert false; return }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_EXHAUSTION_OVERLAY, ex_pos)
+    marrow.sim_add_topic_reply(sim, topic, 3u32, API_EV_EXHAUSTION_OVERLAY, ex_val)
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_PRE_FOOD, 8i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 1u64
+        assert s.hud_phase_draws[0u64].rect.x == 319.0f32
+        assert s.hud_phase_draws[0u64].rect.y == 310.0f32
+        assert s.hud_phase_draws[0u64].rect.w == 81.0f32
+        s.hud_phase_draws.clear()
+    })
+
+    // Exhaustion sticky cancel: slot 2 cancels, slot 3 only updates value -> stays canceled.
+    clear_topic_replies(sim)
+    let .Some(ex_can) = encode_exhaustion_overlay_reply(API_REPLY_FLAG_CANCEL, 0.0f32, 0i32, 0i32) else { assert false; return }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_EXHAUSTION_OVERLAY, ex_can)
+    marrow.sim_add_topic_reply(sim, topic, 3u32, API_EV_EXHAUSTION_OVERLAY, ex_val)
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 0u64
+    })
+
+    // 2. Saturation customized to 6.0 (3 icons) while HungerRestored is canceled -> 3 draws total.
+    clear_topic_replies(sim)
+    let .Some(sa_val) = encode_saturation_overlay_reply(API_REPLY_FLAG_SET_VALUE, 6.0f32, 0i32, 0i32) else { assert false; return }
+    let .Some(hr_can) = encode_hunger_restored_overlay_reply(API_REPLY_FLAG_CANCEL, food_properties_empty(), 0i32, 0i32) else {
+        assert false; return
+    }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_SATURATION_OVERLAY, sa_val)
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_HUNGER_RESTORED_OVERLAY, hr_can)
+    marrow.sim_set_hud_phase_context(sim, .Some(make_food_phase_ctx(marrow.HUD_PHASE_POST_FOOD, 8i32, 411i32, 321i32)))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 3u64
+        s.hud_phase_draws.clear()
+    })
+
+    // 3. Saturation canceled while HungerRestored customized to (2, 0.0) -> 1 shank * 2 = 2 draws.
+    clear_topic_replies(sim)
+    let .Some(sa_can) = encode_saturation_overlay_reply(API_REPLY_FLAG_CANCEL, 0.0f32, 0i32, 0i32) else { assert false; return }
+    let .Some(hr_val) = encode_hunger_restored_overlay_reply(
+        API_REPLY_FLAG_SET_VALUE,
+        FoodProperties { nutrition: 2i32, saturation: 0.0f32, can_always_eat: false },
+        0i32,
+        0i32,
+    ) else { assert false; return }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_SATURATION_OVERLAY, sa_can)
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_HUNGER_RESTORED_OVERLAY, hr_val)
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 2u64
+        s.hud_phase_draws.clear()
+    })
+
+    // 4. HealthRestored customized from 20 -> 14 (2 hearts = 4 quads), then canceled -> 0 draws.
+    clear_topic_replies(sim)
+    let .Some(hp_val) = encode_health_restored_overlay_reply(API_REPLY_FLAG_SET_VALUE, 14.0f32, 0i32, 0i32) else { assert false; return }
+    let trunc: [u8; 3] = [1u8, 1u8, 0u8]
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_HEALTH_RESTORED_OVERLAY, hp_val)
+    marrow.sim_add_topic_reply(sim, topic, 3u32, API_EV_HEALTH_RESTORED_OVERLAY, trunc) // ignored
+    let hp_ctx: marrow.HudPhaseContext = make_food_phase_ctx(marrow.HUD_PHASE_POST_HEALTH, 8i32, 229i32, 321i32)
+    hp_ctx.health = 10i32; hp_ctx.display_health = 10i32
+    marrow.sim_set_hud_phase_context(sim, .Some(hp_ctx))
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 4u64
+        s.hud_phase_draws.clear()
+    })
+
+    clear_topic_replies(sim)
+    let .Some(hp_can) = encode_health_restored_overlay_reply(API_REPLY_FLAG_CANCEL, 0.0f32, 0i32, 0i32) else { assert false; return }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_HEALTH_RESTORED_OVERLAY, hp_can)
+    provide { marrow.SimHost(sim) } { on_hud_phase() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.hud_phase_draws.len() == 0u64
+    })
+}
+
+test "sim_api_tooltip_pre_and_render_events" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHost(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let svc: u64 = api_service_hash()
+    let topic: u64 = api_events_topic_hash()
+    let h_steak: u64 = prim.id_hash_full("minecraft:cooked_beef")
+    let no_eff: [marrow.ItemConsumeEffect; 0] = []
+    marrow.sim_set_item_food(sim, h_steak, 0u32, make_food_info(8i32, 12.8f32, 0u32), no_eff)
+
+    let tip_mask: u32 = API_EV_MASK_TOOLTIP_OVERLAY_PRE | API_EV_MASK_TOOLTIP_OVERLAY_RENDER
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let _r: Vec<u8> = on_service_call(2u32, marrow.CALLER_CAP_CORE, svc, API_OP_REGISTER_LISTENER, must_reg_req(tip_mask))
+    }
+
+    // 1. Pre canceled: no component added and Render event is NOT emitted.
+    let .Some(pre_can) = encode_tooltip_overlay_pre_reply(API_REPLY_FLAG_CANCEL, food_properties_empty()) else {
+        assert false; return
+    }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_TOOLTIP_OVERLAY_PRE, pre_can)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, 0u32, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 0u64
+        assert s.service_bus.calls.len() == 1u64
+        assert s.service_bus.calls[0u64].op == API_EV_TOOLTIP_OVERLAY_PRE
+    })
+
+    // 2. Render canceled: reserves exact (49, 20) blank spacer with 0 draw-command bytes.
+    clear_topic_replies(sim)
+    let .Some(ren_can) = encode_tooltip_overlay_render_reply(API_REPLY_FLAG_CANCEL, 0i32, 0i32, food_properties_empty()) else {
+        assert false; return
+    }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_TOOLTIP_OVERLAY_RENDER, ren_can)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, 0u32, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 1u64
+        assert s.tooltip.components[0u64].width == 49u16
+        assert s.tooltip.components[0u64].height == 20u16
+        assert s.tooltip.components[0u64].cmds.len() == 0u64
+        assert marrow.validate_tooltip_cmds(s.tooltip.components[0u64].cmds.view_of())
+        assert s.service_bus.calls.len() == 2u64
+    })
+
+    // 3. Pre modifies nutrition 8 -> 12 (6 shanks = 54 px wide) and Render shifts origin to (4, 2).
+    clear_topic_replies(sim)
+    let .Some(pre_mod) = encode_tooltip_overlay_pre_reply(
+        API_REPLY_FLAG_SET_VALUE,
+        FoodProperties { nutrition: 12i32, saturation: 12.8f32, can_always_eat: false },
+    ) else { assert false; return }
+    let .Some(ren_pos) = encode_tooltip_overlay_render_reply(API_REPLY_FLAG_SET_POS, 4i32, 2i32, food_properties_empty()) else {
+        assert false; return
+    }
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_TOOLTIP_OVERLAY_PRE, pre_mod)
+    marrow.sim_add_topic_reply(sim, topic, 2u32, API_EV_TOOLTIP_OVERLAY_RENDER, ren_pos)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        marrow.sim_set_tooltip_context(mut s, .Some(make_tooltip_ctx(h_steak, 0u32, 0u32, marrow.TOOLTIP_KIND_LINES)))
+    })
+    provide { marrow.SimHost(sim) } { on_item_tooltip() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.tooltip.components.len() == 1u64
+        assert s.tooltip.components[0u64].width == 54u16
+        assert s.tooltip.components[0u64].height == 20u16
+        assert s.tooltip.components[0u64].cmds.len() > 0u64
+        assert marrow.validate_tooltip_cmds(s.tooltip.components[0u64].cmds.view_of())
+        // First BLIT_SPRITE header stores x (u16 LE at 1..3) = 4 + 5*9 = 49, y (u16 LE at 3..5) = 2.
+        let c: [u8] = s.tooltip.components[0u64].cmds.view_of()
+        assert c[1u64] == 49u8 && c[2u64] == 0u8
+        assert c[3u64] == 2u8 && c[4u64] == 0u8
+    })
+}
+
+test "sim_api_zero_heap_allocs_with_granted_caps_when_no_listeners" {
+    let st: LiveState = LiveState.new()
+    let ctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 1u64
+        host_ctx: 1u64
+        mod_slot: 0u32
+        granted_caps: marrow.CALLER_CAP_CORE
+            | marrow.CALLER_CAP_UI
+            | marrow.CALLER_CAP_INPUT
+            | marrow.CALLER_CAP_WORLD_READ
+            | marrow.CALLER_CAP_NET
+    }
+    provide { AsNoopInvoker } {
+        provide {
+            marrow.Core = marrow.BmodCoreLayer(ctx),
+            marrow.Ui = marrow.BmodUiLayer(ctx),
+            marrow.Input = marrow.BmodInputLayer(ctx),
+            marrow.WorldRead = marrow.BmodWorldReadLayer(ctx),
+            marrow.Net = marrow.BmodNetLayer(ctx)
+        } {
+            budget_probe_hooks_and_emitters(mut st)
+        }
+    }
+}
