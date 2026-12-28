@@ -438,6 +438,17 @@ pub fn measure_overflow_text_px(text: str) -> i32 {
 /// icons in `appleskin:textures/icons.png`, and `tooltip_cmd_text` at `0.75x` scale with
 /// drop shadow for `"xN"` overflow labels.
 pub fn build_tooltip_component_cmds(layout: TooltipLayout, mut b: marrow.TooltipCmdBuilder) -> bool {
+    build_tooltip_component_cmds_at(layout, 0i32, 0i32, mut b)
+}
+
+/// Encodes `layout` into a `marrow.TooltipCmdBuilder` stream offset by `(origin_x, origin_y)`
+/// in component-local logical GUI pixels.
+pub fn build_tooltip_component_cmds_at(
+    layout: TooltipLayout,
+    origin_x: i32,
+    origin_y: i32,
+    mut b: marrow.TooltipCmdBuilder,
+) -> bool {
     marrow.tooltip_cmd_clear(mut b)
     if layout.hunger_bars <= 0i32 {
         return false
@@ -456,27 +467,27 @@ pub fn build_tooltip_component_cmds(layout: TooltipLayout, mut b: marrow.Tooltip
     } else {
         layout.hunger_bars
     }
-    let x: i32 = (h_bars - 1i32) * HUD_ICON_SIZE
+    let x: i32 = origin_x + (h_bars - 1i32) * HUD_ICON_SIZE
     let i: i32 = 0i32
     while i < h_bars * 2i32 {
-        if !marrow.tooltip_cmd_blit_sprite(mut b, empty_id, x, 0i32, 9u16, 9u16, opaque) {
+        if !marrow.tooltip_cmd_blit_sprite(mut b, empty_id, x, origin_y, 9u16, 9u16, opaque) {
             return false
         }
         let outline: FoodOutline = FoodOutline.of(mod_h, def_h, i)
         if outline != FoodOutline.Normal {
-            if !marrow.tooltip_cmd_blit_sprite(mut b, HUNGER_OUTLINE_SPRITE_ID, x, 0i32, 9u16, 9u16, outline.rgba()) {
+            if !marrow.tooltip_cmd_blit_sprite(mut b, HUNGER_OUTLINE_SPRITE_ID, x, origin_y, 9u16, 9u16, outline.rgba()) {
                 return false
             }
         }
         let def_half: bool = def_h.to_i64() - 1i64 == i.to_i64()
         let def_id: str = if def_half { half_id } else { full_id }
-        if !marrow.tooltip_cmd_blit_sprite(mut b, def_id, x, 0i32, 9u16, 9u16, faint) {
+        if !marrow.tooltip_cmd_blit_sprite(mut b, def_id, x, origin_y, 9u16, 9u16, faint) {
             return false
         }
         if mod_h > i {
             let mod_half: bool = mod_h.to_i64() - 1i64 == i.to_i64()
             let mod_id: str = if mod_half { half_id } else { full_id }
-            if !marrow.tooltip_cmd_blit_sprite(mut b, mod_id, x, 0i32, 9u16, 9u16, opaque) {
+            if !marrow.tooltip_cmd_blit_sprite(mut b, mod_id, x, origin_y, 9u16, 9u16, opaque) {
                 return false
             }
         }
@@ -489,8 +500,8 @@ pub fn build_tooltip_component_cmds(layout: TooltipLayout, mut b: marrow.Tooltip
         // rounded to integer GUI px (11, 2) for `TT_CMD_TEXT`.
         if !marrow.tooltip_cmd_text(
             mut b,
-            HUD_ICON_SIZE + 2i32,
-            2i32,
+            origin_x + HUD_ICON_SIZE + 2i32,
+            origin_y + 2i32,
             TOOLTIP_OVERFLOW_TEXT_SCALE,
             TOOLTIP_OVERFLOW_TEXT_RGBA,
             marrow.TOOLTIP_TEXT_SHADOW,
@@ -510,7 +521,7 @@ pub fn build_tooltip_component_cmds(layout: TooltipLayout, mut b: marrow.Tooltip
     } else {
         layout.saturation_bars
     }
-    let sx: i32 = (s_bars - 1i32) * TOOLTIP_SAT_ICON_SIZE
+    let sx: i32 = origin_x + (s_bars - 1i32) * TOOLTIP_SAT_ICON_SIZE
     let si: i32 = 0i32
     while si < s_bars * 2i32 {
         let si_f: f32 = si.to_f32()
@@ -521,7 +532,7 @@ pub fn build_tooltip_component_cmds(layout: TooltipLayout, mut b: marrow.Tooltip
             mut b,
             MOD_ICONS_PATH,
             sx,
-            TOOLTIP_SATURATION_ROW_Y,
+            origin_y + TOOLTIP_SATURATION_ROW_Y,
             7u16,
             7u16,
             u,
@@ -541,8 +552,8 @@ pub fn build_tooltip_component_cmds(layout: TooltipLayout, mut b: marrow.Tooltip
         // rounded to integer GUI px (9, 11) for `TT_CMD_TEXT`.
         if !marrow.tooltip_cmd_text(
             mut b,
-            TOOLTIP_SAT_ICON_SIZE + 2i32,
-            TOOLTIP_SATURATION_ROW_Y + 1i32,
+            origin_x + TOOLTIP_SAT_ICON_SIZE + 2i32,
+            origin_y + TOOLTIP_SATURATION_ROW_Y + 1i32,
             TOOLTIP_OVERFLOW_TEXT_SCALE,
             TOOLTIP_OVERFLOW_TEXT_RGBA,
             marrow.TOOLTIP_TEXT_SHADOW,
@@ -555,20 +566,94 @@ pub fn build_tooltip_component_cmds(layout: TooltipLayout, mut b: marrow.Tooltip
     true
 }
 
-/// Appends `layout` as an embedded `ClientTooltipComponent` during `HOOK_ITEM_TOOLTIP`.
-/// Returns the assigned per-frame `slot_tag` (`>= 1`), or `0` on failure.
-pub fn emit_tooltip_component(layout: TooltipLayout, mut b: marrow.TooltipCmdBuilder) -> u32 needs { marrow.Ui } {
-    if !layout.should_render() {
-        return 0u32
-    }
-    if !build_tooltip_component_cmds(layout, mut b) {
-        return 0u32
-    }
+@budget(max_heap_allocs: 0)
+priv fn tooltip_component_dims(layout: TooltipLayout) -> (u16, u16) {
     let hw: i32 = measure_overflow_text_px(layout.hunger_bars_text)
     let sw: i32 = measure_overflow_text_px(layout.saturation_bars_text)
     let raw_w: i32 = layout.width(hw, sw)
     let max_d: i32 = marrow.TOOLTIP_MAX_COMP_DIM.to_i32()
     let w: u16 = (if raw_w < 1i32 { 1i32 } else if raw_w > max_d { max_d } else { raw_w }).to_u16()
-    let h: u16 = TOOLTIP_OVERLAY_HEIGHT.to_u16()
+    (w, TOOLTIP_OVERLAY_HEIGHT.to_u16())
+}
+
+/// Appends `layout` as an embedded `ClientTooltipComponent` during `HOOK_ITEM_TOOLTIP`.
+/// Returns the assigned per-frame `slot_tag` (`>= 1`), or `0` on failure.
+pub fn emit_tooltip_component(layout: TooltipLayout, mut b: marrow.TooltipCmdBuilder) -> u32 needs { marrow.Ui } {
+    emit_tooltip_component_at(layout, 0i32, 0i32, mut b)
+}
+
+/// Appends `layout` as an embedded `ClientTooltipComponent` offset by `(origin_x, origin_y)`.
+/// Returns the assigned per-frame `slot_tag` (`>= 1`), or `0` on failure.
+pub fn emit_tooltip_component_at(
+    layout: TooltipLayout,
+    origin_x: i32,
+    origin_y: i32,
+    mut b: marrow.TooltipCmdBuilder,
+) -> u32 needs { marrow.Ui } {
+    if !layout.should_render() {
+        return 0u32
+    }
+    if !build_tooltip_component_cmds_at(layout, origin_x, origin_y, mut b) {
+        return 0u32
+    }
+    let (w, h): (u16, u16) = tooltip_component_dims(layout)
     marrow.Ui.tooltip_add_component(w, h, b.buf.view_of())
+}
+
+/// Reserves a blank `ClientTooltipComponent` spacer matching `layout`'s dimensions
+/// without emitting draw commands (used when `TooltipOverlayRenderEvent` is canceled).
+pub fn emit_tooltip_spacer(layout: TooltipLayout) -> u32 needs { marrow.Ui } {
+    let (w, h): (u16, u16) = tooltip_component_dims(layout)
+    let empty: [u8; 0] = []
+    marrow.Ui.tooltip_add_component(w, h, empty)
+}
+
+/// Dispatches `TooltipOverlayPreEvent` and `TooltipOverlayRenderEvent` (when their bits
+/// are set in `listener_mask`) and emits the embedded tooltip component or blank spacer.
+pub fn emit_tooltip_with_events(
+    item_hash: u64,
+    default_food: FoodProperties,
+    modified_food: FoodProperties,
+    rotten: bool,
+    listener_mask: u32,
+    mut b: marrow.TooltipCmdBuilder,
+) -> u32 needs { marrow.Core, marrow.Ui } {
+    let pre: TooltipOverlayPreEvent = TooltipOverlayPreEvent {
+        item_hash
+        default_food
+        modified_food
+        canceled: false
+    }
+    if (listener_mask & API_EV_MASK_TOOLTIP_OVERLAY_PRE) != 0u32 {
+        pre = dispatch_tooltip_overlay_pre_event(pre)
+        if pre.canceled {
+            return 0u32
+        }
+    }
+    let layout: TooltipLayout = compute_tooltip_layout(pre.default_food, pre.modified_food, rotten)
+    if !layout.should_render() {
+        return 0u32
+    }
+    if (listener_mask & API_EV_MASK_TOOLTIP_OVERLAY_RENDER) == 0u32 {
+        return emit_tooltip_component(layout, mut b)
+    }
+    let ren: TooltipOverlayRenderEvent = dispatch_tooltip_overlay_render_event(TooltipOverlayRenderEvent {
+        item_hash
+        x: 0i32
+        y: 0i32
+        default_food: pre.default_food
+        modified_food: pre.modified_food
+        canceled: false
+    })
+    if ren.canceled {
+        return emit_tooltip_spacer(layout)
+    }
+    if ren.modified_food != pre.modified_food {
+        let render_layout: TooltipLayout = compute_tooltip_layout(ren.default_food, ren.modified_food, rotten)
+        if !render_layout.should_render() {
+            return emit_tooltip_spacer(layout)
+        }
+        return emit_tooltip_component_at(render_layout, ren.x, ren.y, mut b)
+    }
+    emit_tooltip_component_at(layout, ren.x, ren.y, mut b)
 }

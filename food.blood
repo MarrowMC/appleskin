@@ -680,3 +680,99 @@ pub fn resolve_held_food(
     cache.result = chosen
     chosen
 }
+
+/// Queries live `minecraft:food` and `minecraft:consumable` components for `(item_hash, meta_id)`
+/// and dispatches `FoodValuesEvent` when `API_EV_MASK_FOOD_VALUES` is set in `listener_mask`.
+/// Performs zero heap allocations and zero service-bus calls when no listener is registered.
+pub fn query_stack_food_with_events(
+    item_hash: u64,
+    meta_id: u32,
+    player_id: u32,
+    listener_mask: u32,
+) -> Option<QueriedFoodResult> needs { marrow.Core, marrow.WorldRead } {
+    let .Some(q) = query_stack_food(item_hash, meta_id) else {
+        return .None
+    }
+    if (listener_mask & API_EV_MASK_FOOD_VALUES) == 0u32 {
+        return .Some(q)
+    }
+    let ev: FoodValuesEvent = dispatch_food_values_event(FoodValuesEvent {
+        player_id
+        item_hash
+        meta_id
+        default_food: q.default_food
+        modified_food: q.modified_food
+    })
+    let out: QueriedFoodResult = q
+    out.modified_food = ev.modified_food
+    .Some(out)
+}
+
+/// Resolves the local player's consumable held food (main hand first, then off-hand
+/// when `allow_offhand` is `true`), dispatching `FoodValuesEvent` on cache misses when
+/// `API_EV_MASK_FOOD_VALUES` is set in `listener_mask`.
+pub fn resolve_held_food_with_events(
+    mut cache: HeldFoodCache,
+    gui_tick: i32,
+    food_level: i32,
+    invulnerable: bool,
+    allow_offhand: bool,
+    listener_mask: u32,
+) -> Option<QueriedFoodResult> needs { marrow.Core, marrow.WorldRead } {
+    if (listener_mask & API_EV_MASK_FOOD_VALUES) == 0u32 {
+        return resolve_held_food(mut cache, gui_tick, food_level, invulnerable, allow_offhand)
+    }
+    let sel: u32 = marrow.WorldRead.player_selected_slot(marrow.LOCAL_PLAYER_ID.to_u64())
+    let main_slot: u16 = if sel <= marrow.PLAYER_MAX_HOTBAR_SLOT { sel.to_u16() } else { 0u16 }
+    let (mh, mm): (u64, u32) = stack_identity(marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, main_slot))
+    let (oh, om): (u64, u32) = if allow_offhand {
+        stack_identity(marrow.WorldRead.player_slot_get(marrow.LOCAL_PLAYER_ID, PLAYER_OFFHAND_SLOT))
+    } else {
+        (0u64, 0u32)
+    }
+
+    if cache.valid
+        && cache.last_gui_tick == gui_tick
+        && cache.main_hash == mh
+        && cache.main_meta == mm
+        && cache.off_hash == oh
+        && cache.off_meta == om
+        && cache.food_level == food_level
+        && cache.invulnerable == invulnerable
+        && cache.allow_offhand == allow_offhand
+    {
+        return cache.result
+    }
+
+    let chosen: Option<QueriedFoodResult> = .None
+    if mh != 0u64 {
+        if query_stack_food_with_events(mh, mm, marrow.LOCAL_PLAYER_ID, listener_mask) is .Some(q) {
+            let can_eat: bool = marrow.WorldRead.player_can_eat(marrow.LOCAL_PLAYER_ID, q.modified_food.can_always_eat)
+                || can_consume(food_level, invulnerable, q.modified_food)
+            if can_eat {
+                chosen = .Some(q)
+            }
+        }
+    }
+    if chosen is .None && allow_offhand && oh != 0u64 {
+        if query_stack_food_with_events(oh, om, marrow.LOCAL_PLAYER_ID, listener_mask) is .Some(q) {
+            let can_eat: bool = marrow.WorldRead.player_can_eat(marrow.LOCAL_PLAYER_ID, q.modified_food.can_always_eat)
+                || can_consume(food_level, invulnerable, q.modified_food)
+            if can_eat {
+                chosen = .Some(q)
+            }
+        }
+    }
+
+    cache.valid = true
+    cache.last_gui_tick = gui_tick
+    cache.main_hash = mh
+    cache.main_meta = mm
+    cache.off_hash = oh
+    cache.off_meta = om
+    cache.food_level = food_level
+    cache.invulnerable = invulnerable
+    cache.allow_offhand = allow_offhand
+    cache.result = chosen
+    chosen
+}

@@ -30,6 +30,8 @@ pub struct LiveState {
     pub tooltip_cmds: marrow.TooltipCmdBuilder
     /// Session-only in-game config screen state (never persisted).
     pub config_screen: ConfigScreenState
+    /// Bounded per-slot registry of `appleskin.events.v1` listeners (preserved across world loads).
+    pub api_listeners: ApiListenerTable
 }
 
 /// 8-byte `std.hot` anchor holding a heap-boxed `LiveState`.
@@ -53,10 +55,11 @@ pub fn LiveState.new() -> LiveState {
         debug_cache: DebugFactCache.new()
         tooltip_cmds: marrow.tooltip_cmd_builder_new()
         config_screen: ConfigScreenState.new()
+        api_listeners: ApiListenerTable.new()
     }
 }
 
-/// Clears all transient per-world and session-only UI state while keeping `config`.
+/// Clears all transient per-world and session-only UI state while keeping `config` and `api_listeners`.
 @budget(max_heap_allocs: 0)
 pub fn LiveState.reset_session(mut st: LiveState) {
     st.flash.reset()

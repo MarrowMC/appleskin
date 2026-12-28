@@ -111,16 +111,25 @@ All 22 upstream JSON files copied verbatim and verified valid JSON (compiled to 
 
 ## 15. Cross-Mod Interop and Public API
 
-| ID | Surface | Upstream Source | Blood Module | Status |
-| --- | --- | --- | --- | --- |
-| API-1 | `FoodValuesEvent` | `api/event/FoodValuesEvent.java` | `api.blood` | `done` |
-| API-2 | `ExhaustionOverlayEvent` | `api/event/HUDOverlayEvent.java` | `api.blood` | `done` |
-| API-3 | `SaturationOverlayEvent` | `api/event/HUDOverlayEvent.java` | `api.blood` | `done` |
-| API-4 | `HungerRestoredOverlayEvent` | `api/event/HUDOverlayEvent.java` | `api.blood` | `done` |
-| API-5 | `HealthRestoredOverlayEvent` | `api/event/HUDOverlayEvent.java` | `api.blood` | `done` |
-| API-6 | `TooltipOverlayPreEvent` | `api/event/TooltipOverlayEvent.java` | `api.blood` | `done` |
-| API-7 | `TooltipOverlayRenderEvent` | `api/event/TooltipOverlayEvent.java` | `api.blood` | `done` |
-| INT-1 | JEI / recipe-viewer item tooltip rendering | `mixin/JEIRenderHelperMixin.java` | `tooltip.blood`, `hooks.blood` | `done` |
+AppleSkin declares `has_services: true` and `provides: ["appleskin.api.v1"]` in `marrow.blood` (`sdk: "^0.3.10"`) and dispatches all 7 events live on the `appleskin.events.v1` topic via `Core.service_emit`.
+
+| ID | Surface | Upstream Source | Blood Module | Status | Notes |
+| --- | --- | --- | --- | --- | --- |
+| API-1 | `FoodValuesEvent` | `api/event/FoodValuesEvent.java` | `api.blood`, `food.blood`, `hooks.blood` | `done` | `API_EV_FOOD_VALUES` (`1`), dispatched in `query_stack_food_with_events` (held food, tooltips, and `API_OP_QUERY_FOOD_VALUES`). |
+| API-2 | `ExhaustionOverlayEvent` | `api/event/HUDOverlayEvent.java` | `api.blood`, `hooks.blood` | `done` | `API_EV_EXHAUSTION_OVERLAY` (`2`), dispatched in `render_phase_pre_food` (cancel, `exhaustion`, `x`/`y`). |
+| API-3 | `SaturationOverlayEvent` | `api/event/HUDOverlayEvent.java` | `api.blood`, `hooks.blood` | `done` | `API_EV_SATURATION_OVERLAY` (`3`), dispatched in `render_phase_post_food` (cancel, `saturation_level`, `x`/`y`). |
+| API-4 | `HungerRestoredOverlayEvent` | `api/event/HUDOverlayEvent.java` | `api.blood`, `hooks.blood` | `done` | `API_EV_HUNGER_RESTORED_OVERLAY` (`4`), dispatched in `render_phase_post_food` (cancel, `food`, `x`/`y`). |
+| API-5 | `HealthRestoredOverlayEvent` | `api/event/HUDOverlayEvent.java` | `api.blood`, `hooks.blood` | `done` | `API_EV_HEALTH_RESTORED_OVERLAY` (`5`), dispatched in `render_phase_post_health` (cancel, `modified_health`, `x`/`y`). |
+| API-6 | `TooltipOverlayPreEvent` | `api/event/TooltipOverlayEvent.java` | `api.blood`, `tooltip.blood`, `hooks.blood` | `done` | `API_EV_TOOLTIP_OVERLAY_PRE` (`6`), dispatched in `emit_tooltip_with_events` (cancel skips reserving space and skips `Render`; `modified_food` override). |
+| API-7 | `TooltipOverlayRenderEvent` | `api/event/TooltipOverlayEvent.java` | `api.blood`, `tooltip.blood`, `hooks.blood` | `done` | `API_EV_TOOLTIP_OVERLAY_RENDER` (`7`), dispatched in `emit_tooltip_with_events` (cancel reserves a blank `(w, h)` spacer; `x`/`y` and `modified_food` override; component-local `(0, 0)` origin). |
+| INT-1 | JEI / recipe-viewer item tooltip rendering | `mixin/JEIRenderHelperMixin.java` | `tooltip.blood`, `hooks.blood` | `done` | Handles `TOOLTIP_FLAG_SHOW_ITEM` identically to vanilla slot tooltips. |
+
+### Service-Bus Contract and Marrow SDK Notes
+
+- **Service (`appleskin.api.v1`):** `API_OP_VERSION` (`1`), `API_OP_REGISTER_LISTENER` (`2`), `API_OP_UNREGISTER_LISTENER` (`3`), and `API_OP_QUERY_FOOD_VALUES` (`4`, requires `marrow.CALLER_CAP_WORLD_READ`).
+- **Two-step listener registration (zero-alloc fast path):** Downstream mods call `Core.service_subscribe(marrow.service_hash("appleskin.events.v1"), true)` and `Core.service_call(marrow.service_hash("appleskin.api.v1"), API_OP_REGISTER_LISTENER, encode_listener_mask_req(mask), mut out)`. Marrow `v0.3.22` has no `Core.service_has_subscribers(topic_hash)` probe, and `bmod_call_service_io` allocates `req_buf` and `resp_buf` `Vec<u8>` buffers on every `Core.service_emit` call. Gating on the bounded 64-slot `ApiListenerTable` keeps unsubscribed frames at 0 heap allocations and 0 vtable calls, preserves registrations across `on_world_load`, and isolates each mod slot on unregister.
+- **Broadcast semantics:** `Core.service_emit` broadcasts the initial event payload to all subscribers in `(topo_rank, mod_slot)` order rather than chaining one subscriber's mutated payload into the next. AppleSkin folds valid replies in order using explicit `API_REPLY_FLAG_*` bits (`CANCEL` is sticky; `SET_POS` and `SET_VALUE` update only the flagged fields), and ignores malformed, truncated, non-finite, or out-of-range replies.
+- **Tooltip render coordinates:** Because `HOOK_ITEM_TOOLTIP` (`TOOLTIP_KIND_LINES`) runs before Minecraft computes final tooltip screen placement, `TooltipOverlayRenderEvent` passes component-local `(0, 0)` coordinates.
 
 *(Note: `on_item_tooltip` handles `TOOLTIP_FLAG_SHOW_ITEM` emitted by `Ui.tooltip_show_item` and `kit_vanilla.mc_item_tooltip_sdk` identically to vanilla slot tooltips. Mod Menu integration (`MCAT` metadata, `assets/appleskin/appleskin.png` icon, `has_config_screen: true`, `.ScreenLifecycle` `SCREEN_EVENT_OPEN_CONFIG`, and `commands:` tab-completion) shipped in `v0.0.2`.)*
 

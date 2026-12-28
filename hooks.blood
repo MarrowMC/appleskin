@@ -438,17 +438,29 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui } {
 }
 
 /// Renders the `HUD_PHASE_PRE_FOOD` exhaustion underlay strictly behind vanilla hunger shanks.
-pub fn render_phase_pre_food(st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Ui, marrow.WorldRead } {
+pub fn render_phase_pre_food(st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
     if !st.config.show_food_exhaustion_hud_underlay || ctx.vehicle_max_hearts > 0i32 {
         return
     }
     let exh: f32 = read_local_exhaustion(st.client_sync)
-    let _ok: bool = draw_exhaustion_underlay(exh, ctx.x, ctx.y)
+    let ev: ExhaustionOverlayEvent = ExhaustionOverlayEvent {
+        exhaustion: exh
+        x: ctx.x
+        y: ctx.y
+        canceled: false
+    }
+    if st.api_listeners.has_listener(API_EV_MASK_EXHAUSTION_OVERLAY) {
+        ev = dispatch_exhaustion_overlay_event(ev)
+        if ev.canceled {
+            return
+        }
+    }
+    let _ok: bool = draw_exhaustion_underlay(ev.exhaustion, ev.x, ev.y)
 }
 
 /// Renders the `HUD_PHASE_POST_FOOD` saturation overlay and flashing held-food
 /// hunger and saturation-restored previews.
-pub fn render_phase_post_food(mut st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Ui, marrow.WorldRead } {
+pub fn render_phase_post_food(mut st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
     if !should_render_any_overlays(st.config) || ctx.vehicle_max_hearts > 0i32 {
         return
     }
@@ -461,36 +473,61 @@ pub fn render_phase_post_food(mut st: LiveState, ctx: marrow.HudPhaseContext) ne
 
     let food_level: i32 = vitals.food.to_i32()
     let sat: f32 = st.client_sync.effective_saturation(vitals.saturation)
+    let listener_mask: u32 = st.api_listeners.active_mask()
     update_bar_offsets_from_phase(mut st, ctx, vitals)
 
     if st.config.show_saturation_hud_overlay {
-        let _sd: u32 = draw_saturation_overlay(0.0f32, sat, ctx.x, ctx.y, 1.0f32, st.offsets.food)
+        let sat_ev: SaturationOverlayEvent = SaturationOverlayEvent {
+            saturation_level: sat
+            x: ctx.x
+            y: ctx.y
+            canceled: false
+        }
+        if (listener_mask & API_EV_MASK_SATURATION_OVERLAY) != 0u32 {
+            sat_ev = dispatch_saturation_overlay_event(sat_ev)
+        }
+        if !sat_ev.canceled {
+            let _sd: u32 = draw_saturation_overlay(0.0f32, sat_ev.saturation_level, sat_ev.x, sat_ev.y, 1.0f32, st.offsets.food)
+        }
     }
 
     let invuln: bool = is_player_invulnerable(vitals)
     let allow_off: bool = st.config.show_food_values_hud_overlay_when_offhand
-    let .Some(held) = resolve_held_food(mut st.held_food, ctx.gui_ticks, food_level, invuln, allow_off) else {
+    let .Some(held) = resolve_held_food_with_events(mut st.held_food, ctx.gui_ticks, food_level, invuln, allow_off, listener_mask) else {
         st.flash.reset()
         return
     }
 
     if st.config.show_food_values_hud_overlay {
-        let food_hunger: i32 = held.modified_food.nutrition
-        let food_sat: f32 = held.modified_food.saturation
-        let rotten: bool = is_rotten(held.consumable)
-        let _hd: u32 = draw_hunger_overlay(food_hunger, food_level, ctx.x, ctx.y, st.flash.alpha, rotten, st.offsets.food)
+        let hr_ev: HungerRestoredOverlayEvent = HungerRestoredOverlayEvent {
+            current_food_level: food_level
+            item_hash: held.item_hash
+            food: held.modified_food
+            x: ctx.x
+            y: ctx.y
+            canceled: false
+        }
+        if (listener_mask & API_EV_MASK_HUNGER_RESTORED_OVERLAY) != 0u32 {
+            hr_ev = dispatch_hunger_restored_overlay_event(hr_ev)
+        }
+        if !hr_ev.canceled {
+            let food_hunger: i32 = hr_ev.food.nutrition
+            let food_sat: f32 = hr_ev.food.saturation
+            let rotten: bool = is_rotten(held.consumable)
+            let _hd: u32 = draw_hunger_overlay(food_hunger, food_level, hr_ev.x, hr_ev.y, st.flash.alpha, rotten, st.offsets.food)
 
-        if st.config.show_saturation_hud_overlay {
-            let sat_gained: f32 = compute_saturation_gained(food_level, sat, food_hunger, food_sat)
-            if sat_gained > 0.0f32 {
-                let _gd: u32 = draw_saturation_overlay(sat_gained, sat, ctx.x, ctx.y, st.flash.alpha, st.offsets.food)
+            if st.config.show_saturation_hud_overlay {
+                let sat_gained: f32 = compute_saturation_gained(food_level, sat, food_hunger, food_sat)
+                if sat_gained > 0.0f32 {
+                    let _gd: u32 = draw_saturation_overlay(sat_gained, sat, hr_ev.x, hr_ev.y, st.flash.alpha, st.offsets.food)
+                }
             }
         }
     }
 }
 
 /// Renders the `HUD_PHASE_POST_HEALTH` flashing estimated-health-restored heart preview.
-pub fn render_phase_post_health(mut st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Ui, marrow.WorldRead } {
+pub fn render_phase_post_health(mut st: LiveState, ctx: marrow.HudPhaseContext) needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
     if !should_render_any_overlays(st.config) {
         return
     }
@@ -504,7 +541,8 @@ pub fn render_phase_post_health(mut st: LiveState, ctx: marrow.HudPhaseContext) 
     let food_level: i32 = vitals.food.to_i32()
     let invuln: bool = is_player_invulnerable(vitals)
     let allow_off: bool = st.config.show_food_values_hud_overlay_when_offhand
-    let .Some(held) = resolve_held_food(mut st.held_food, ctx.gui_ticks, food_level, invuln, allow_off) else {
+    let listener_mask: u32 = st.api_listeners.active_mask()
+    let .Some(held) = resolve_held_food_with_events(mut st.held_food, ctx.gui_ticks, food_level, invuln, allow_off, listener_mask) else {
         st.flash.reset()
         return
     }
@@ -547,16 +585,29 @@ pub fn render_phase_post_health(mut st: LiveState, ctx: marrow.HudPhaseContext) 
     let raw_mod: f32 = vitals.health + inc
     let mod_hp: f32 = if raw_mod < vitals.max_health { raw_mod } else { vitals.max_health }
     if mod_hp > vitals.health {
-        let hc: u64 = st.offsets.health_count.to_u64()
-        let _d: u32 = draw_health_overlay(
-            vitals.health,
-            mod_hp,
-            hardcore,
-            ctx.x,
-            ctx.y,
-            st.flash.alpha,
-            st.offsets.health.view_of()[0u64..hc],
-        )
+        let hp_ev: HealthRestoredOverlayEvent = HealthRestoredOverlayEvent {
+            modified_health: mod_hp
+            item_hash: held.item_hash
+            food: held.modified_food
+            x: ctx.x
+            y: ctx.y
+            canceled: false
+        }
+        if (listener_mask & API_EV_MASK_HEALTH_RESTORED_OVERLAY) != 0u32 {
+            hp_ev = dispatch_health_restored_overlay_event(hp_ev)
+        }
+        if !hp_ev.canceled && hp_ev.modified_health > vitals.health {
+            let hc: u64 = st.offsets.health_count.to_u64()
+            let _d: u32 = draw_health_overlay(
+                vitals.health,
+                hp_ev.modified_health,
+                hardcore,
+                hp_ev.x,
+                hp_ev.y,
+                st.flash.alpha,
+                st.offsets.health.view_of()[0u64..hc],
+            )
+        }
     }
 }
 
@@ -612,7 +663,8 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Wo
         return
     }
 
-    let .Some(q) = query_stack_food(ctx.item_hash, ctx.meta_id) else {
+    let listener_mask: u32 = sl[0u64].api_listeners.active_mask()
+    let .Some(q) = query_stack_food_with_events(ctx.item_hash, ctx.meta_id, marrow.LOCAL_PLAYER_ID, listener_mask) else {
         return
     }
     let hide_tip: bool = ctx_hide || q.consumable.hide_tooltip
@@ -620,11 +672,25 @@ pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Wo
         return
     }
 
-    let layout: TooltipLayout = compute_tooltip_layout(q.default_food, q.modified_food, is_rotten(q.consumable))
-    if !layout.should_render() {
-        return
-    }
-    let _tag: u32 = emit_tooltip_component(layout, mut sl[0u64].tooltip_cmds)
+    let _tag: u32 = emit_tooltip_with_events(
+        ctx.item_hash,
+        q.default_food,
+        q.modified_food,
+        is_rotten(q.consumable),
+        listener_mask,
+        mut sl[0u64].tooltip_cmds,
+    )
+}
+
+/// Synchronous cross-mod service handler (`has_services: true`, `provides: ["appleskin.api.v1"]`).
+pub fn on_service_call(
+    caller_slot: u32,
+    caller_caps: u64,
+    service_hash: u64,
+    op: u16,
+    req: [u8],
+) -> Vec<u8> needs { marrow.Core, marrow.WorldRead } {
+    handle_api_service_call(caller_slot, caller_caps, service_hash, op, req)
 }
 
 /// 2D post-GUI render hook (`.Hud2d`). Renders only the `/appleskin` config screen;
